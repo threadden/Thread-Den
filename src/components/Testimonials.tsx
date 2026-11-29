@@ -12,7 +12,7 @@ import {
   MessageSquarePlus,
 } from "lucide-react";
 import { CustomerReview, UserProfile, Product } from "../types";
-import { normalizePhone } from "../firebase";
+import { normalizePhone } from "../dbClient";
 
 interface TestimonialsProps {
   theme: "dark" | "light";

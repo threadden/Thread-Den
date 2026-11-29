@@ -17,11 +17,12 @@ import {
 import { motion, AnimatePresence } from "motion/react";
 import { UserProfile } from "../types";
 import {
-  checkExistingUserDuplicate,
-  findUserByCredential,
-  saveUserProfile,
+  loginCustomerAccount,
+  signupCustomerAccount,
+  getAdminAuthStatus,
+  claimAdminAccount,
   verifyAdminCredentials,
-} from "../firebase";
+} from "../dbClient";
 
 // Streetwear avatar presets for customer signup
 const AVATAR_PRESETS = [
@@ -81,12 +82,19 @@ export default function AuthModal({
   const [selectedAvatar, setSelectedAvatar] = useState(AVATAR_PRESETS[0]);
 
   // Admin Login state (Merchant Hub Back-Office)
-  const [adminUsername, setAdminUsername] = useState("");
+  const [adminUsername, setAdminUsername] = useState("admin");
   const [adminPassword, setAdminPassword] = useState("");
+  const [adminConfirmPassword, setAdminConfirmPassword] = useState("");
   const [showAdminPassword, setShowAdminPassword] = useState(false);
   const [adminError, setAdminError] = useState("");
   const [isAdminLoading, setIsAdminLoading] = useState(false);
   const [isCheckingDb, setIsCheckingDb] = useState(false);
+  const [adminStatus, setAdminStatus] = useState<{
+    loaded: boolean;
+    configured: boolean;
+    configuredByEnv: boolean;
+    claimed: boolean;
+  }>({ loaded: false, configured: true, configuredByEnv: false, claimed: true });
 
   // Feedback errors
   const [customerError, setCustomerError] = useState("");
@@ -98,6 +106,25 @@ export default function AuthModal({
       setCustomerMode(initialCustomerMode);
       setCustomerError("");
       setAdminError("");
+      setAdminPassword("");
+      setAdminConfirmPassword("");
+      getAdminAuthStatus()
+        .then((status) => {
+          setAdminStatus({
+            loaded: true,
+            configured: status.configured,
+            configuredByEnv: status.configuredByEnv,
+            claimed: status.claimed,
+          });
+        })
+        .catch(() => {
+          setAdminStatus({
+            loaded: true,
+            configured: false,
+            configuredByEnv: false,
+            claimed: false,
+          });
+        });
     }
   }, [isOpen, initialRole, initialCustomerMode]);
 
@@ -106,7 +133,7 @@ export default function AuthModal({
   const isDark = theme === "dark";
 
   // -------------------------------------------------------------
-  // CUSTOMER LOGIN: SUBMIT (Phone or Email + Password via Firestore)
+  // CUSTOMER LOGIN: SUBMIT (Phone or Email + Password via PostgreSQL)
   // -------------------------------------------------------------
   const handleCustomerLoginSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -140,31 +167,17 @@ export default function AuthModal({
 
     setIsCheckingDb(true);
     try {
-      const matchedUser = await findUserByCredential(credentialValue, loginMethod);
-
-      if (!matchedUser) {
-        setCustomerError(
-          loginMethod === "phone"
-            ? "No customer account found with this phone number. Please switch to Email ID or Sign Up first."
-            : "No customer account found with this email ID. Please switch to Phone Number or Sign Up first."
-        );
-        return;
-      }
-
-      if (!matchedUser.password) {
-        setCustomerError("This account does not have a password set. Please sign up to create a password account.");
-        return;
-      }
-
-      if (matchedUser.password !== customerLoginPassword) {
-        setCustomerError("Incorrect password. Please check your password and try again.");
-        return;
-      }
-
+      const matchedUser = await loginCustomerAccount(
+        credentialValue,
+        customerLoginPassword,
+        loginMethod
+      );
+      setCustomerLoginPassword("");
       onCustomerLogin(matchedUser);
-    } catch (err) {
-      console.error("Firestore customer login error:", err);
-      setCustomerError("Unable to access the account database. Please try again.");
+    } catch (err: any) {
+      setCustomerError(
+        err?.message || "Unable to access the PostgreSQL account database. Please try again."
+      );
     } finally {
       setIsCheckingDb(false);
     }
@@ -205,41 +218,33 @@ export default function AuthModal({
 
     setIsCheckingDb(true);
     try {
-      const duplicateCheck = await checkExistingUserDuplicate({
-        email: cleanEmail,
-        phone: cleanPhone,
-      });
-
-      if (duplicateCheck.exists) {
-        setCustomerError(duplicateCheck.message || "An account with this email or phone number already exists. Please log in.");
-        return;
-      }
-
-      const newUser: UserProfile = {
-        id: `usr_${Date.now().toString().slice(-6)}`,
+      const newUser = await signupCustomerAccount({
         name: cleanName,
-        email: cleanEmail,
         phone: cleanPhone,
+        email: cleanEmail,
         password: cleanPassword,
         avatarUrl: selectedAvatar,
-        createdAt: new Date().toISOString().split("T")[0],
-        savedAddresses: [],
-        bankDetails: {},
-      };
-
-      await saveUserProfile(newUser);
+      });
+      setSignupPassword("");
       onCustomerLogin(newUser);
-    } catch (err) {
-      console.error("Firestore user registration error:", err);
-      setCustomerError("Failed to save your account in the database. Please try again.");
+    } catch (err: any) {
+      setCustomerError(
+        err?.message || "Failed to save your account in the PostgreSQL database. Please try again."
+      );
     } finally {
       setIsCheckingDb(false);
     }
   };
 
   // -------------------------------------------------------------
-  // ADMIN LOGIN SUBMIT (Single Admin Account verified in Firestore)
+  // ADMIN LOGIN / FIRST-RUN SETUP SUBMIT (PostgreSQL or Env Admin)
   // -------------------------------------------------------------
+  const needsAdminFirstSetup =
+    adminStatus.loaded &&
+    adminStatus.configured &&
+    !adminStatus.configuredByEnv &&
+    !adminStatus.claimed;
+
   const handleAdminLoginSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setAdminError("");
@@ -249,19 +254,41 @@ export default function AuthModal({
       return;
     }
 
+    if (needsAdminFirstSetup) {
+      if (adminPassword.length < 6) {
+        setAdminError("Please choose an admin password of at least 6 characters.");
+        return;
+      }
+      if (adminPassword !== adminConfirmPassword) {
+        setAdminError("Admin passwords do not match.");
+        return;
+      }
+    }
+
     setIsAdminLoading(true);
     try {
-      const result = await verifyAdminCredentials(adminUsername, adminPassword);
+      const result = needsAdminFirstSetup
+        ? await claimAdminAccount(adminUsername, adminPassword)
+        : await verifyAdminCredentials(adminUsername, adminPassword);
+
       if (result.ok) {
         setAdminPassword("");
+        setAdminConfirmPassword("");
         onAdminLogin();
         onClose();
       } else {
+        if ("needsSetup" in result && result.needsSetup) {
+          setAdminStatus((prev) => ({
+            ...prev,
+            loaded: true,
+            configured: true,
+            claimed: false,
+          }));
+        }
         setAdminError(result.error || "Invalid admin username or password.");
       }
-    } catch (err) {
-      console.error("Admin authentication error:", err);
-      setAdminError("Unable to verify admin credentials against database.");
+    } catch (err: any) {
+      setAdminError(err?.message || "Unable to verify admin credentials against database.");
     } finally {
       setIsAdminLoading(false);
     }
@@ -513,7 +540,7 @@ export default function AuthModal({
                     className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/25 text-amber-300 text-xs flex items-center gap-2 font-medium"
                   >
                     <RefreshCw className="w-4 h-4 shrink-0 animate-spin text-amber-400" />
-                    <span>Accessing Firestore Database...</span>
+                    <span>Connecting to PostgreSQL Database...</span>
                   </motion.div>
                 )}
 
@@ -872,7 +899,7 @@ export default function AuthModal({
             )}
 
             {/* ============================================================== */}
-            {/* VIEW B: ADMIN - Admin Login (UNCHANGED)                        */}
+            {/* VIEW B: ADMIN - PostgreSQL Merchant Admin Login / Setup        */}
             {/* ============================================================== */}
             {role === "admin" && (
               <motion.div
@@ -883,6 +910,30 @@ export default function AuthModal({
                 transition={{ duration: 0.18 }}
                 className="space-y-4"
               >
+                {adminStatus.loaded && !adminStatus.configured && !adminStatus.configuredByEnv && (
+                  <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/30 text-amber-300 text-xs flex items-start gap-2.5 leading-relaxed">
+                    <AlertCircle className="w-4 h-4 shrink-0 text-amber-400 mt-0.5" />
+                    <div>
+                      <p className="font-bold text-amber-200">PostgreSQL Database Setup Required</p>
+                      <p className="mt-0.5 text-amber-300/90">
+                        Add <code className="font-mono">PGHOST</code>, <code className="font-mono">PGPORT</code>, <code className="font-mono">PGDATABASE</code>, <code className="font-mono">PGUSER</code>, and <code className="font-mono">PGPASSWORD</code> (or <code className="font-mono">POSTGRES_URL</code>) in <strong>Settings &rarr; Secrets</strong> to persist your merchant admin account and catalog.
+                      </p>
+                    </div>
+                  </div>
+                )}
+
+                {needsAdminFirstSetup && (
+                  <div className="p-3 rounded-xl bg-emerald-500/10 border border-emerald-500/30 text-emerald-300 text-xs flex items-start gap-2.5 leading-relaxed">
+                    <ShieldCheck className="w-4 h-4 shrink-0 text-emerald-400 mt-0.5" />
+                    <div>
+                      <p className="font-bold text-emerald-200">First-Time Merchant Admin Setup</p>
+                      <p className="mt-0.5 text-emerald-300/90">
+                        Create your single Merchant Hub administrator username and password. It will be hashed and saved in your PostgreSQL database.
+                      </p>
+                    </div>
+                  </div>
+                )}
+
                 {adminError && (
                   <motion.div
                     initial={{ opacity: 0, y: -6 }}
@@ -908,7 +959,7 @@ export default function AuthModal({
                       <input
                         type="text"
                         required
-                        placeholder="Enter admin username"
+                        placeholder="Enter admin username (e.g. admin)"
                         value={adminUsername}
                         onChange={(e) => {
                           setAdminUsername(e.target.value);
@@ -930,14 +981,18 @@ export default function AuthModal({
                         isDark ? "text-zinc-400" : "text-zinc-600"
                       }`}
                     >
-                      Admin Password *
+                      {needsAdminFirstSetup ? "Create Admin Password *" : "Admin Password *"}
                     </label>
                     <div className="relative">
                       <Lock className="w-4 h-4 absolute left-3 top-3 text-zinc-400" />
                       <input
                         type={showAdminPassword ? "text" : "password"}
                         required
-                        placeholder="Enter admin password"
+                        placeholder={
+                          needsAdminFirstSetup
+                            ? "Choose a strong password (min. 6 characters)"
+                            : "Enter admin password"
+                        }
                         value={adminPassword}
                         onChange={(e) => {
                           setAdminPassword(e.target.value);
@@ -964,21 +1019,52 @@ export default function AuthModal({
                     </div>
                   </div>
 
+                  {needsAdminFirstSetup && (
+                    <div>
+                      <label
+                        className={`block text-[10px] font-mono uppercase font-bold mb-1.5 ${
+                          isDark ? "text-zinc-400" : "text-zinc-600"
+                        }`}
+                      >
+                        Confirm Admin Password *
+                      </label>
+                      <div className="relative">
+                        <Lock className="w-4 h-4 absolute left-3 top-3 text-zinc-400" />
+                        <input
+                          type={showAdminPassword ? "text" : "password"}
+                          required
+                          placeholder="Re-enter admin password"
+                          value={adminConfirmPassword}
+                          onChange={(e) => {
+                            setAdminConfirmPassword(e.target.value);
+                            setAdminError("");
+                          }}
+                          className={`w-full pl-9 pr-4 py-2.5 rounded-xl border text-xs outline-none transition-all font-mono ${
+                            isDark
+                              ? "bg-zinc-950 border-zinc-800 text-white focus:border-amber-400"
+                              : "bg-white border-zinc-300 text-zinc-900 focus:border-zinc-950"
+                          }`}
+                          id="admin-claim-confirm-password-input"
+                        />
+                      </div>
+                    </div>
+                  )}
+
                   <button
                     type="submit"
-                    disabled={isAdminLoading}
+                    disabled={isAdminLoading || (adminStatus.loaded && !adminStatus.configured && !adminStatus.configuredByEnv)}
                     className="w-full py-3.5 px-4 rounded-2xl font-display font-black text-xs flex items-center justify-center gap-2 bg-amber-400 hover:bg-amber-300 text-zinc-950 shadow-lg shadow-amber-500/20 transition-all active:scale-98 cursor-pointer disabled:opacity-50"
                     id="submit-admin-login-btn"
                   >
                     {isAdminLoading ? (
                       <span className="flex items-center gap-2">
                         <span className="w-3.5 h-3.5 border-2 border-zinc-950 border-t-transparent rounded-full animate-spin" />
-                        Authenticating Merchant...
+                        {needsAdminFirstSetup ? "Creating Merchant Admin..." : "Authenticating Merchant..."}
                       </span>
                     ) : (
                       <span className="flex items-center gap-2">
                         <ShieldCheck className="w-4 h-4" />
-                        Sign In to Merchant Hub
+                        {needsAdminFirstSetup ? "Create Admin & Open Merchant Hub" : "Sign In to Merchant Hub"}
                       </span>
                     )}
                   </button>

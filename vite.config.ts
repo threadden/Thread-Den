@@ -18,7 +18,6 @@ export default defineConfig(() => {
           manualChunks: {
             'vendor-react': ['react', 'react-dom'],
             'vendor-motion': ['motion'],
-            'vendor-firebase': ['firebase/app', 'firebase/auth', 'firebase/firestore'],
             'vendor-pdf': ['jspdf', 'jspdf-autotable'],
             'vendor-charts': ['recharts'],
             'vendor-icons': ['lucide-react'],

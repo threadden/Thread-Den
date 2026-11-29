@@ -32,7 +32,7 @@ import {
   getProductColorImage,
   getProductBackImage,
 } from "../data";
-import { normalizePhone } from "../firebase";
+import { normalizePhone } from "../dbClient";
 import OrderHistory from "./OrderHistory";
 import { generateOrderPDF } from "../utils/generateOrderPDF";
 

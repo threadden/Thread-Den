@@ -7,6 +7,7 @@ import { registerStylistRoutes } from "./stylistRoutes";
 import { registerNotificationRoutes } from "./notificationRoutes";
 import { registerRazorpayRoutes } from "./razorpayRoutes";
 import { registerBillPdfRoutes } from "./pdfInvoice";
+import { registerDbRoutes } from "./dbRoutes";
 
 dotenv.config({ path: [".env.local", ".env"] });
 
@@ -44,8 +45,8 @@ app.use((req, res, next) => {
       styleSrc,
       "font-src 'self' data: https://fonts.gstatic.com;",
       "img-src 'self' data: blob: https:;",
-      "connect-src 'self' ws: wss: https://*.googleapis.com https://*.firebaseio.com https://*.firebaseapp.com wss://*.firebaseio.com https://firestore.googleapis.com https://identitytoolkit.googleapis.com https://securetoken.googleapis.com https://api.razorpay.com https://lumberjack.razorpay.com https://checkout.razorpay.com https://fonts.googleapis.com https://fonts.gstatic.com;",
-      "frame-src 'self' https://api.razorpay.com https://checkout.razorpay.com https://*.firebaseapp.com;",
+      "connect-src 'self' ws: wss: https://*.googleapis.com https://api.razorpay.com https://lumberjack.razorpay.com https://checkout.razorpay.com https://fonts.googleapis.com https://fonts.gstatic.com;",
+      "frame-src 'self' https://api.razorpay.com https://checkout.razorpay.com;",
       "media-src 'self' blob: data:;",
       "object-src 'none';",
       "base-uri 'self';",
@@ -225,6 +226,7 @@ registerStylistRoutes(app, getGeminiClient, moduleDirname);
 registerNotificationRoutes(app);
 registerRazorpayRoutes(app);
 registerBillPdfRoutes(app);
+registerDbRoutes(app);
 
 /**
  * Health check endpoint

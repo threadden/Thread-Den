@@ -12,7 +12,6 @@ import {
   WOMEN_CATEGORIES,
   inferProductCollection,
   DEFAULT_CALCULATOR,
-  DEFAULT_ORDERS,
   DEFAULT_BRAND_PARTNERS,
 } from "./data";
 
@@ -56,22 +55,24 @@ const FilterModal = lazy(() => import("./components/FilterModal"));
 const AuthModal = lazy(() => import("./components/AuthModal"));
 const AiStylistModal = lazy(() => import("./components/AiStylistModal"));
 import {
-  testFirestoreConnection,
+  testDbConnection,
   seedProductsIfEmpty,
   subscribeProducts,
   saveProductDoc,
   deleteProductDoc,
-  updateProductStockDoc,
-  getUserProfile,
   saveUserProfile,
-  ensureSingleAdminAccount,
   saveOrderDoc,
+  updateOrderDoc,
   subscribeOrders,
   subscribeUsers,
   subscribeReviews,
   saveReviewDoc,
   deleteReviewDoc,
-} from "./firebase";
+  clearCustomerToken,
+  clearAdminToken,
+  hasAdminToken,
+  hasCustomerToken,
+} from "./dbClient";
 
 export default function App() {
   // --- 0. 5-SECOND BRAND INTRO SPLASH ON INITIAL LOAD ---
@@ -135,9 +136,14 @@ export default function App() {
   };
 
   const handleAdminSignOut = () => {
+    clearAdminToken();
     setIsAdminAuthenticated(false);
     sessionStorage.removeItem("tshirt_reseller_admin_auth");
     setCurrentMode("customer");
+    setRegisteredUsers([]);
+    if (!hasCustomerToken()) {
+      setOrders([]);
+    }
     setNotifications((prev) => [
       {
         id: `notif_${Date.now()}`,
@@ -183,58 +189,38 @@ export default function App() {
 
   const [isAccountOpen, setIsAccountOpen] = useState<boolean>(false);
 
-  // Synchronize User profile with Firestore database on mount
+  // Synchronize catalog, orders, and reviews with PostgreSQL backend on mount
   useEffect(() => {
-    // 1. Test Firestore database connection & ensure single admin account exists
-    testFirestoreConnection();
-    ensureSingleAdminAccount().catch(console.error);
-
-    // 2. Refresh current user details from Firestore if user session exists
-    const savedUserJson = localStorage.getItem("tshirt_reseller_user");
-    if (savedUserJson) {
-      try {
-        const localUser: UserProfile = JSON.parse(savedUserJson);
-        if (localUser.id) {
-          getUserProfile(localUser.id)
-            .then((freshDbProfile) => {
-              if (freshDbProfile) {
-                console.log("Matched and refreshed user account from Firestore database:", freshDbProfile.name);
-                setCurrentUser(freshDbProfile);
-              } else {
-                // Account no longer exists in Firestore (e.g. deleted) -> sign out locally
-                localStorage.removeItem("tshirt_reseller_user");
-                setCurrentUser(null);
-              }
-            })
-            .catch(() => {
-              localStorage.removeItem("tshirt_reseller_user");
-              setCurrentUser(null);
-            });
-        }
-      } catch (err) {
-        console.warn("Failed to parse local user profile:", err);
-        localStorage.removeItem("tshirt_reseller_user");
-      }
+    // Clean up any legacy unverified client-side user cache
+    try {
+      localStorage.removeItem("tshirt_reseller_user");
+      localStorage.removeItem("tshirt_reseller_orders");
+    } catch {
+      // Ignore storage errors
     }
 
-    // 3. Seed catalog articles to Firestore database if empty
-    seedProductsIfEmpty(DEFAULT_PRODUCTS).catch(console.error);
+    // 1. Test PostgreSQL connection and seed initial catalog if empty
+    testDbConnection()
+      .then((connected) => {
+        if (connected) {
+          seedProductsIfEmpty(DEFAULT_PRODUCTS).catch(console.error);
+        }
+      })
+      .catch(console.error);
 
-    // 4. Real-time subscription to articles database (connected to Merchant Hub)
+    // 2. Poll/sync articles database (connected to Merchant Hub)
     const unsubProducts = subscribeProducts((dbProducts) => {
       if (dbProducts && dbProducts.length > 0) {
         setProducts(dbProducts);
       }
     });
 
-    // 5. Real-time subscription to orders database
+    // 3. Authenticated orders sync (customer sees own orders; admin sees all)
     const unsubOrders = subscribeOrders((dbOrders) => {
-      if (dbOrders && dbOrders.length > 0) {
-        setOrders(dbOrders);
-      }
+      setOrders(dbOrders);
     });
 
-    // 6. Real-time subscription to registered customer profiles & customer reviews
+    // 4. Admin-only registered customer profiles & public customer reviews
     const unsubUsers = subscribeUsers((dbUsers) => {
       setRegisteredUsers(dbUsers);
     });
@@ -250,18 +236,6 @@ export default function App() {
       unsubReviews();
     };
   }, []);
-
-  useEffect(() => {
-    try {
-      if (currentUser) {
-        localStorage.setItem("tshirt_reseller_user", JSON.stringify(currentUser));
-      } else {
-        localStorage.removeItem("tshirt_reseller_user");
-      }
-    } catch {
-      // Ignore storage errors
-    }
-  }, [currentUser]);
 
   const [products, setProducts] = useState<Product[]>(() => {
     const parsed = safeReadJson<Product[]>("tshirt_reseller_products", []);
@@ -311,9 +285,7 @@ export default function App() {
     return DEFAULT_PRODUCTS;
   });
 
-  const [orders, setOrders] = useState<Order[]>(() =>
-    safeReadJson<Order[]>("tshirt_reseller_orders", DEFAULT_ORDERS)
-  );
+  const [orders, setOrders] = useState<Order[]>([]);
 
   const [brandPartners, setBrandPartners] = useState<BrandPartner[]>(() =>
     safeReadJson<BrandPartner[]>("tshirt_reseller_brand_partners", DEFAULT_BRAND_PARTNERS)
@@ -590,10 +562,6 @@ export default function App() {
   }, [products]);
 
   useEffect(() => {
-    safeWriteJson("tshirt_reseller_orders", orders);
-  }, [orders]);
-
-  useEffect(() => {
     safeWriteJson("tshirt_reseller_calculator", calculator);
   }, [calculator]);
 
@@ -742,7 +710,7 @@ export default function App() {
     localStorage.setItem("tshirt_reseller_whatsapp", newWhatsApp);
   };
 
-  // Synchronize article updates, additions and removals with Firestore database
+  // Synchronize article updates, additions and removals with PostgreSQL database
   const handleUpdateProducts = async (updated: Product[]) => {
     setProducts(updated);
 
@@ -754,23 +722,23 @@ export default function App() {
           await deleteProductDoc(prevP.id);
         }
       }
-      // Save/persist all updated and newly created articles in Firestore database
+      // Save/persist all updated and newly created articles in PostgreSQL
       for (const p of updated) {
         await saveProductDoc(p);
       }
     } catch (err) {
-      console.error("Error saving updated articles to Firestore database:", err);
+      console.error("Error saving updated articles to PostgreSQL:", err);
     }
   };
 
-  // Synchronize user profile updates, saved addresses, and bank details with Firestore database
+  // Synchronize user profile updates, saved addresses, and bank details with PostgreSQL
   const handleUpdateUser = async (updatedUser: UserProfile) => {
     setCurrentUser(updatedUser);
     try {
-      await saveUserProfile(updatedUser);
-      console.log("Updated user account profile in Firestore database:", updatedUser.name);
+      const saved = await saveUserProfile(updatedUser);
+      setCurrentUser(saved);
     } catch (err) {
-      console.error("Error saving user profile to Firestore database:", err);
+      console.error("Error saving user profile to PostgreSQL:", err);
     }
   };
 
@@ -846,17 +814,15 @@ export default function App() {
     };
 
     setOrders((prev) => [newOrder, ...prev]);
-    // Persist new order to Firestore database
-    saveOrderDoc(newOrder).catch((e) => console.error("Error persisting order to Firestore:", e));
+    // Persist order in PostgreSQL (also deducts product stock atomically in SQL transaction)
+    saveOrderDoc(newOrder).catch((e) => console.error("Error persisting order to PostgreSQL:", e));
 
-    // Deduct from Stock Count
+    // Optimistically update local product stock count
     setProducts((prevProducts) => {
       return prevProducts.map((p) => {
         const orderedItem = orderData.items.find((item) => item.productId === p.id);
         if (orderedItem) {
           const nextStock = Math.max(0, p.stockCount - orderedItem.quantity);
-          // Persist stock count in Firestore database
-          updateProductStockDoc(p.id, nextStock).catch(console.error);
           return {
             ...p,
             stockCount: nextStock,
@@ -938,8 +904,8 @@ export default function App() {
       prevOrders.map((o) => {
         if (o.id === orderId) {
           const updatedOrder: Order = { ...o, dispatchStatus };
-          saveOrderDoc(updatedOrder).catch((e) =>
-            console.error("Error persisting dispatchStatus to Firestore:", e)
+          updateOrderDoc(orderId, { dispatchStatus }).catch((e) =>
+            console.error("Error persisting dispatchStatus to PostgreSQL:", e)
           );
           return updatedOrder;
         }
@@ -948,13 +914,19 @@ export default function App() {
     );
   };
 
-  // Persist order status updates made inside MerchantPortal to Firestore
+  // Persist order status updates made inside MerchantPortal to PostgreSQL
   const handleUpdateOrders = (updatedOrders: Order[]) => {
     setOrders(updatedOrders);
     updatedOrders.forEach((ord) => {
       const prev = orders.find((p) => p.id === ord.id);
       if (!prev || prev.status !== ord.status || prev.dispatchStatus !== ord.dispatchStatus) {
-        saveOrderDoc(ord).catch((e) => console.error("Error syncing order update to Firestore:", e));
+        updateOrderDoc(ord.id, {
+          status: ord.status,
+          dispatchStatus: ord.dispatchStatus,
+          trackingNumber: ord.trackingNumber,
+          carrier: ord.carrier,
+          estimatedDelivery: ord.estimatedDelivery,
+        }).catch((e) => console.error("Error syncing order update to PostgreSQL:", e));
       }
     });
   };
@@ -965,26 +937,33 @@ export default function App() {
     if (!targetOrder) return;
 
     if (targetOrder.status !== "pending") {
-      alert(`Order ${orderId} cannot be cancelled as it is already ${targetOrder.status}.`);
+      setNotifications((prev) => [
+        {
+          id: `notif-${Date.now()}`,
+          title: "Cancellation Unavailable",
+          body: `Order ${orderId} cannot be cancelled as it is already ${targetOrder.status}.`,
+          timestamp: new Date().toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit" }),
+        },
+        ...prev,
+      ]);
       return;
     }
 
     const cancelledOrder: Order = { ...targetOrder, status: "cancelled" };
 
-    // 1. Update Order Status to 'cancelled' and sync to Firestore
+    // 1. Update Order Status to 'cancelled' and restock atomically in PostgreSQL
     setOrders((prevOrders) =>
       prevOrders.map((o) => (o.id === orderId ? cancelledOrder : o))
     );
-    saveOrderDoc(cancelledOrder).catch(console.error);
+    updateOrderDoc(orderId, { status: "cancelled" }).catch(console.error);
 
-    // 2. Add items back to product inventory stock and Firestore
+    // 2. Optimistically add items back to local product inventory stock
     setProducts((prevProducts) => {
       return prevProducts.map((p) => {
         const cancelledItems = targetOrder.items.filter((item) => item.productId === p.id);
         if (cancelledItems.length > 0) {
           const returnedQty = cancelledItems.reduce((sum, item) => sum + item.quantity, 0);
           const nextStock = p.stockCount + returnedQty;
-          updateProductStockDoc(p.id, nextStock).catch(console.error);
           return {
             ...p,
             stockCount: nextStock,
@@ -1422,7 +1401,7 @@ export default function App() {
               )}
             </div>
 
-            {/* Customer Reviews Section (Live Firestore + Profile Display) */}
+            {/* Customer Reviews Section (Live PostgreSQL + Profile Display) */}
             <Testimonials
               theme={theme}
               reviews={reviews}
@@ -1628,7 +1607,11 @@ export default function App() {
             currentUser={currentUser}
             onLogin={(user) => handleCustomerLogin(user)}
             onLogout={() => {
+              clearCustomerToken();
               setCurrentUser(null);
+              if (!hasAdminToken()) {
+                setOrders([]);
+              }
               setNotifications((prev) => [
                 {
                   id: `notif_${Date.now()}`,
@@ -1640,7 +1623,7 @@ export default function App() {
               ]);
             }}
             onUpdateUser={handleUpdateUser}
-            userOrders={orders}
+            userOrders={currentUser ? orders.filter((o) => !o.userId || o.userId === currentUser.id) : []}
             currencySymbol={currencySymbol}
             merchantWhatsApp={merchantWhatsApp}
             theme={theme}

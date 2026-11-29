@@ -212,6 +212,8 @@ export default function CartSidebar({
     razorpayHandle: "@johnraj",
     currency: "INR",
   });
+  const [configError, setConfigError] = useState<string | null>(null);
+  const [isRefreshingConfig, setIsRefreshingConfig] = useState(false);
   const [razorpayRefInput, setRazorpayRefInput] = useState("");
   const [hasOpenedRazorpayLink, setHasOpenedRazorpayLink] = useState(false);
   const [pendingGatewayOrder, setPendingGatewayOrder] = useState<PendingGatewayOrderState | null>(
@@ -265,18 +267,38 @@ export default function CartSidebar({
     }
   }, [currentUser, customerName, customerPhone, customerEmail, customerAddress]);
 
-  // Fetch Razorpay gateway availability when drawer opens
+  const refreshRazorpayConfig = async () => {
+    setIsRefreshingConfig(true);
+    try {
+      const resp = await fetch("/api/payments/razorpay/config", { cache: "no-store" });
+      const contentType = resp.headers.get("content-type") || "";
+      if (!resp.ok) {
+        setConfigError(`Gateway config endpoint returned HTTP ${resp.status}.`);
+        return;
+      }
+      if (!contentType.includes("application/json")) {
+        setConfigError(
+          "Backend /api/payments/razorpay/config is not responding with JSON on this host (static SPA redirect detected). Deploy with the Node server (npm start) or serverless /api functions and set RAZORPAY_KEY_ID & RAZORPAY_KEY_SECRET there."
+        );
+        return;
+      }
+      const cfg = (await resp.json()) as RazorpayConfigState;
+      if (cfg && typeof cfg.mode === "string") {
+        setRazorpayConfig(cfg);
+        setConfigError(null);
+      }
+    } catch (err: any) {
+      setConfigError(err?.message || "Unable to reach /api/payments/razorpay/config.");
+    } finally {
+      setIsRefreshingConfig(false);
+    }
+  };
+
+  // Fetch Razorpay gateway availability when drawer opens or advances to payment portal
   useEffect(() => {
-    if (!isOpen) return;
-    fetch("/api/payments/razorpay/config")
-      .then((r) => (r.ok ? r.json() : null))
-      .then((cfg: RazorpayConfigState | null) => {
-        if (cfg) setRazorpayConfig(cfg);
-      })
-      .catch(() => {
-        // Keep sandbox fallback silently
-      });
-  }, [isOpen]);
+    if (!isOpen && !isAtPaymentPortal) return;
+    refreshRazorpayConfig();
+  }, [isOpen, isAtPaymentPortal]);
 
   const isDark = theme === "dark";
   const subtotal = cart.reduce((sum, item) => sum + item.product.price * item.quantity, 0);
@@ -643,6 +665,16 @@ export default function CartSidebar({
         upiQrDataUrl: orderData.upiQrDataUrl || null,
       };
       setPendingGatewayOrder(nextSession);
+      if (orderData.mode === "live_sdk") {
+        setRazorpayConfig((prev) => ({
+          ...prev,
+          configured: true,
+          sdkConfigured: true,
+          mode: "live_sdk",
+          autoAmountMode: orderData.autoAmountMode || "razorpay_checkout",
+          keyId: orderData.keyId || prev.keyId,
+        }));
+      }
       return nextSession;
     } catch (err: any) {
       setPaymentError(err?.message || "Could not initialize Razorpay gateway session.");
@@ -2209,30 +2241,48 @@ export default function CartSidebar({
                         </div>
 
                         {/* Honest Explanation Banner: Why razorpay.me asks for manual entry */}
-                        <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/30 text-[11px] leading-relaxed space-y-1.5">
-                          <div className="font-display font-bold text-amber-400 flex items-center gap-1.5">
-                            <AlertCircle className="w-3.5 h-3.5 shrink-0" />
-                            Auto-Amount Checkout Requires Razorpay API Keys
+                        <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/30 text-[11px] leading-relaxed space-y-2">
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="font-display font-bold text-amber-400 flex items-center gap-1.5">
+                              <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                              {configError
+                                ? "Live Gateway Backend Unreachable on This Host"
+                                : "Auto-Amount Checkout Requires Razorpay API Keys"}
+                            </div>
+                            <button
+                              type="button"
+                              onClick={refreshRazorpayConfig}
+                              disabled={isRefreshingConfig}
+                              className="px-2 py-0.5 rounded bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 font-mono text-[10px] font-bold cursor-pointer shrink-0"
+                            >
+                              {isRefreshingConfig ? "Checking..." : "Retry"}
+                            </button>
                           </div>
-                          <p className={isDark ? "text-zinc-300" : "text-zinc-700"}>
-                            Razorpay blocks automatic amount pre-filling on static{" "}
-                            <span className="font-mono">razorpay.me/@johnraj</span> URLs.
-                            To make the{" "}
-                            <strong>
-                              exact {currencySymbol}
-                              {totalAmount.toLocaleString()}
-                            </strong>{" "}
-                            appear automatically with zero typing, add{" "}
-                            <span className="font-mono text-amber-300">
-                              RAZORPAY_KEY_ID
-                            </span>{" "}
-                            and{" "}
-                            <span className="font-mono text-amber-300">
-                              RAZORPAY_KEY_SECRET
-                            </span>{" "}
-                            (from Razorpay Dashboard → Account &amp; Settings → API Keys) in{" "}
-                            <strong>Settings → Secrets</strong>.
-                          </p>
+                          {configError ? (
+                            <p className={isDark ? "text-zinc-300" : "text-zinc-700"}>
+                              {configError}
+                            </p>
+                          ) : (
+                            <p className={isDark ? "text-zinc-300" : "text-zinc-700"}>
+                              Razorpay blocks automatic amount pre-filling on static{" "}
+                              <span className="font-mono">razorpay.me/@johnraj</span> URLs.
+                              To make the{" "}
+                              <strong>
+                                exact {currencySymbol}
+                                {totalAmount.toLocaleString()}
+                              </strong>{" "}
+                              appear automatically with zero typing, add{" "}
+                              <span className="font-mono text-amber-300">
+                                RAZORPAY_KEY_ID
+                              </span>{" "}
+                              and{" "}
+                              <span className="font-mono text-amber-300">
+                                RAZORPAY_KEY_SECRET
+                              </span>{" "}
+                              (from Razorpay Dashboard → Account &amp; Settings → API Keys) in{" "}
+                              <strong>Settings → Secrets</strong> on the active deployment (or re-publish your Shared App after saving Secrets).
+                            </p>
+                          )}
                         </div>
 
                         {/* Exact Amount Box + Copy */}

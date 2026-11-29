@@ -1,0 +1,498 @@
+import { Product, UserProfile, Order, CustomerReview } from "./types";
+
+// ============================================================================
+// In-Memory Session Token Store (Never stored in localStorage/sessionStorage)
+// ============================================================================
+let customerAuthToken: string | null = null;
+let adminAuthToken: string | null = null;
+let pgConfiguredStatus: boolean | null = null;
+
+export function clearCustomerToken(): void {
+  customerAuthToken = null;
+  notifyOrderListeners();
+}
+
+export function clearAdminToken(): void {
+  adminAuthToken = null;
+  notifyOrderListeners();
+  notifyUserListeners();
+}
+
+export function hasCustomerToken(): boolean {
+  return Boolean(customerAuthToken);
+}
+
+export function hasAdminToken(): boolean {
+  return Boolean(adminAuthToken);
+}
+
+export class DbUnconfiguredError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "DbUnconfiguredError";
+  }
+}
+
+export class ApiRequestError extends Error {
+  status: number;
+  needsSetup?: boolean;
+
+  constructor(message: string, status: number, needsSetup?: boolean) {
+    super(message);
+    this.name = "ApiRequestError";
+    this.status = status;
+    this.needsSetup = needsSetup;
+  }
+}
+
+type Listener<T> = (data: T) => void;
+const productListeners = new Set<Listener<Product[]>>();
+const orderListeners = new Set<Listener<Order[]>>();
+const userListeners = new Set<Listener<UserProfile[]>>();
+const reviewListeners = new Set<Listener<CustomerReview[]>>();
+
+export function normalizePhone(phone: string): string {
+  return (phone || "").replace(/[^0-9]/g, "");
+}
+
+async function apiFetch<T>(
+  url: string,
+  options: RequestInit & { tokenMode?: "customer" | "admin" | "any" | "none" } = {}
+): Promise<T> {
+  const { tokenMode = "none", headers: customHeaders, ...rest } = options;
+
+  const headers: Record<string, string> = {
+    Accept: "application/json",
+    ...(rest.body ? { "Content-Type": "application/json" } : {}),
+    ...((customHeaders as Record<string, string>) || {}),
+  };
+
+  let token: string | null = null;
+  if (tokenMode === "admin") token = adminAuthToken;
+  else if (tokenMode === "customer") token = customerAuthToken;
+  else if (tokenMode === "any") token = adminAuthToken || customerAuthToken;
+
+  if (token) {
+    headers["Authorization"] = `Bearer ${token}`;
+  }
+
+  const res = await fetch(url, {
+    ...rest,
+    cache: "no-store",
+    headers,
+  });
+
+  const contentType = res.headers.get("content-type") || "";
+  if (!contentType.includes("application/json")) {
+    throw new ApiRequestError(
+      `Unexpected non-JSON response (${res.status}) from ${url}.`,
+      res.status
+    );
+  }
+
+  const data = await res.json();
+
+  if (res.status === 503 && data?.configured === false) {
+    pgConfiguredStatus = false;
+    throw new DbUnconfiguredError(
+      data?.error ||
+        "PostgreSQL database is not configured yet. Add PGHOST, PGPORT, PGDATABASE, PGUSER, PGPASSWORD in Settings → Secrets."
+    );
+  }
+
+  if (!res.ok) {
+    throw new ApiRequestError(
+      data?.error || `Request failed (${res.status}).`,
+      res.status,
+      Boolean(data?.needsSetup)
+    );
+  }
+
+  pgConfiguredStatus = true;
+  return data as T;
+}
+
+async function notifyProductListeners(): Promise<void> {
+  if (productListeners.size === 0) return;
+  try {
+    const data = await apiFetch<{ products: Product[] }>("/api/db/products");
+    if (Array.isArray(data.products) && data.products.length > 0) {
+      productListeners.forEach((cb) => cb(data.products));
+    }
+  } catch (err) {
+    if (!(err instanceof DbUnconfiguredError)) {
+      console.warn("Product sync warning:", err);
+    }
+  }
+}
+
+async function notifyOrderListeners(): Promise<void> {
+  if (orderListeners.size === 0) return;
+  if (!adminAuthToken && !customerAuthToken) {
+    return;
+  }
+  try {
+    const data = await apiFetch<{ orders: Order[] }>("/api/db/orders", {
+      tokenMode: "any",
+    });
+    if (Array.isArray(data.orders)) {
+      orderListeners.forEach((cb) => cb(data.orders));
+    }
+  } catch (err) {
+    if (!(err instanceof DbUnconfiguredError)) {
+      console.warn("Orders sync warning:", err);
+    }
+  }
+}
+
+async function notifyUserListeners(): Promise<void> {
+  if (userListeners.size === 0 || !adminAuthToken) return;
+  try {
+    const data = await apiFetch<{ users: UserProfile[] }>("/api/db/users", {
+      tokenMode: "admin",
+    });
+    if (Array.isArray(data.users)) {
+      userListeners.forEach((cb) => cb(data.users));
+    }
+  } catch (err) {
+    if (!(err instanceof DbUnconfiguredError)) {
+      console.warn("Users sync warning:", err);
+    }
+  }
+}
+
+async function notifyReviewListeners(): Promise<void> {
+  if (reviewListeners.size === 0) return;
+  try {
+    const data = await apiFetch<{ reviews: CustomerReview[] }>("/api/db/reviews");
+    if (Array.isArray(data.reviews)) {
+      reviewListeners.forEach((cb) => cb(data.reviews));
+    }
+  } catch (err) {
+    if (!(err instanceof DbUnconfiguredError)) {
+      console.warn("Reviews sync warning:", err);
+    }
+  }
+}
+
+// ============================================================================
+// 1. DATABASE CONNECTION TEST
+// ============================================================================
+export async function testDbConnection(): Promise<boolean> {
+  try {
+    const data = await apiFetch<{ ok: boolean; configured: boolean }>("/api/db/health");
+    pgConfiguredStatus = Boolean(data.configured);
+    return Boolean(data.ok);
+  } catch {
+    return false;
+  }
+}
+
+// ============================================================================
+// 2. CUSTOMER ACCOUNTS & AUTHENTICATION
+// ============================================================================
+export async function loginCustomerAccount(
+  identifier: string,
+  password: string,
+  loginMethod: "phone" | "email"
+): Promise<UserProfile> {
+  const data = await apiFetch<{ user: UserProfile; token: string }>("/api/db/auth/login", {
+    method: "POST",
+    body: JSON.stringify({ identifier, password, loginMethod }),
+  });
+  customerAuthToken = data.token;
+  void notifyOrderListeners();
+  return data.user;
+}
+
+export async function signupCustomerAccount(payload: {
+  name: string;
+  phone: string;
+  email: string;
+  password: string;
+  avatarUrl?: string;
+}): Promise<UserProfile> {
+  const data = await apiFetch<{ user: UserProfile; token: string }>("/api/db/auth/signup", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+  customerAuthToken = data.token;
+  void notifyOrderListeners();
+  return data.user;
+}
+
+export async function getUserProfile(): Promise<UserProfile | null> {
+  if (!customerAuthToken) return null;
+  try {
+    const data = await apiFetch<{ user: UserProfile }>("/api/db/auth/me", {
+      tokenMode: "customer",
+    });
+    return data.user;
+  } catch {
+    return null;
+  }
+}
+
+export async function saveUserProfile(user: UserProfile): Promise<UserProfile> {
+  const data = await apiFetch<{ user: UserProfile }>(
+    `/api/db/users/${encodeURIComponent(user.id)}`,
+    {
+      method: "PUT",
+      tokenMode: "any",
+      body: JSON.stringify({
+        name: user.name,
+        email: user.email,
+        phone: user.phone,
+        avatarUrl: user.avatarUrl,
+        savedAddresses: user.savedAddresses,
+        bankDetails: user.bankDetails,
+        wishlistProductIds: user.wishlistProductIds,
+      }),
+    }
+  );
+  void notifyUserListeners();
+  return data.user;
+}
+
+export async function purgeAllCustomerAccounts(): Promise<number> {
+  const data = await apiFetch<{ deletedCount: number }>("/api/db/users", {
+    method: "DELETE",
+    tokenMode: "admin",
+  });
+  void notifyUserListeners();
+  return Number(data.deletedCount || 0);
+}
+
+export function subscribeUsers(onUpdate: (users: UserProfile[]) => void): () => void {
+  userListeners.add(onUpdate);
+  if (adminAuthToken) {
+    void notifyUserListeners();
+  }
+  const timer = window.setInterval(() => {
+    if (document.visibilityState === "visible" && adminAuthToken && pgConfiguredStatus !== false) {
+      void notifyUserListeners();
+    }
+  }, 20_000);
+
+  return () => {
+    userListeners.delete(onUpdate);
+    window.clearInterval(timer);
+  };
+}
+
+// ============================================================================
+// 3. MERCHANT ADMIN AUTHENTICATION
+// ============================================================================
+export async function getAdminAuthStatus(): Promise<{
+  configured: boolean;
+  configuredByEnv: boolean;
+  claimed: boolean;
+}> {
+  try {
+    return await apiFetch<{
+      configured: boolean;
+      configuredByEnv: boolean;
+      claimed: boolean;
+    }>("/api/db/admin/status");
+  } catch (err) {
+    if (err instanceof DbUnconfiguredError) {
+      return { configured: false, configuredByEnv: false, claimed: false };
+    }
+    throw err;
+  }
+}
+
+export async function claimAdminAccount(
+  username: string,
+  password: string
+): Promise<{ ok: boolean; error?: string }> {
+  try {
+    const data = await apiFetch<{ ok: boolean; token: string }>("/api/db/admin/claim", {
+      method: "POST",
+      body: JSON.stringify({ username: username.trim(), password }),
+    });
+    adminAuthToken = data.token;
+    void notifyOrderListeners();
+    void notifyUserListeners();
+    return { ok: true };
+  } catch (err: any) {
+    return {
+      ok: false,
+      error: err?.message || "Failed to initialize admin credentials.",
+    };
+  }
+}
+
+export async function verifyAdminCredentials(
+  username: string,
+  password: string
+): Promise<{ ok: boolean; needsSetup?: boolean; error?: string }> {
+  try {
+    const data = await apiFetch<{ ok: boolean; token: string }>("/api/db/admin/login", {
+      method: "POST",
+      body: JSON.stringify({ username: username.trim(), password }),
+    });
+    adminAuthToken = data.token;
+    void notifyOrderListeners();
+    void notifyUserListeners();
+    return { ok: true };
+  } catch (err: any) {
+    return {
+      ok: false,
+      needsSetup: Boolean(err?.needsSetup),
+      error: err?.message || "Unable to verify admin credentials.",
+    };
+  }
+}
+
+// ============================================================================
+// 4. PRODUCTS CATALOG DATABASE
+// ============================================================================
+export async function seedProductsIfEmpty(defaultProducts: Product[]): Promise<void> {
+  if (!defaultProducts || defaultProducts.length === 0) return;
+  try {
+    const data = await apiFetch<{ seeded: boolean }>("/api/db/products/seed", {
+      method: "POST",
+      body: JSON.stringify({ products: defaultProducts }),
+    });
+    if (data.seeded) {
+      void notifyProductListeners();
+    }
+  } catch (err) {
+    if (!(err instanceof DbUnconfiguredError)) {
+      console.warn("Product seeding skipped:", err);
+    }
+  }
+}
+
+export async function saveProductDoc(product: Product): Promise<void> {
+  await apiFetch(`/api/db/products/${encodeURIComponent(product.id)}`, {
+    method: "PUT",
+    tokenMode: "admin",
+    body: JSON.stringify(product),
+  });
+  void notifyProductListeners();
+}
+
+export async function deleteProductDoc(productId: string): Promise<void> {
+  await apiFetch(`/api/db/products/${encodeURIComponent(productId)}`, {
+    method: "DELETE",
+    tokenMode: "admin",
+  });
+  void notifyProductListeners();
+}
+
+export async function updateProductStockDoc(productId: string, stockCount: number): Promise<void> {
+  await apiFetch(`/api/db/products/${encodeURIComponent(productId)}/stock`, {
+    method: "PATCH",
+    tokenMode: "admin",
+    body: JSON.stringify({ stockCount }),
+  });
+  void notifyProductListeners();
+}
+
+export function subscribeProducts(onUpdate: (products: Product[]) => void): () => void {
+  productListeners.add(onUpdate);
+  void notifyProductListeners();
+  const timer = window.setInterval(() => {
+    if (document.visibilityState === "visible" && pgConfiguredStatus !== false) {
+      void notifyProductListeners();
+    }
+  }, 25_000);
+
+  return () => {
+    productListeners.delete(onUpdate);
+    window.clearInterval(timer);
+  };
+}
+
+// ============================================================================
+// 5. ORDERS DATABASE
+// ============================================================================
+export async function saveOrderDoc(order: Order): Promise<Order | null> {
+  if (!adminAuthToken && !customerAuthToken) return null;
+  const data = await apiFetch<{ order: Order }>("/api/db/orders", {
+    method: "POST",
+    tokenMode: "any",
+    body: JSON.stringify(order),
+  });
+  void notifyOrderListeners();
+  void notifyProductListeners();
+  return data.order;
+}
+
+export async function updateOrderDoc(
+  orderId: string,
+  patch: Partial<Pick<Order, "status" | "dispatchStatus" | "trackingNumber" | "carrier" | "estimatedDelivery">>
+): Promise<Order | null> {
+  if (!adminAuthToken && !customerAuthToken) return null;
+  const data = await apiFetch<{ order: Order }>(
+    `/api/db/orders/${encodeURIComponent(orderId)}`,
+    {
+      method: "PATCH",
+      tokenMode: "any",
+      body: JSON.stringify(patch),
+    }
+  );
+  void notifyOrderListeners();
+  if (patch.status === "cancelled") {
+    void notifyProductListeners();
+  }
+  return data.order;
+}
+
+export function subscribeOrders(onUpdate: (orders: Order[]) => void): () => void {
+  orderListeners.add(onUpdate);
+  if (adminAuthToken || customerAuthToken) {
+    void notifyOrderListeners();
+  }
+  const timer = window.setInterval(() => {
+    if (
+      document.visibilityState === "visible" &&
+      (adminAuthToken || customerAuthToken) &&
+      pgConfiguredStatus !== false
+    ) {
+      void notifyOrderListeners();
+    }
+  }, 15_000);
+
+  return () => {
+    orderListeners.delete(onUpdate);
+    window.clearInterval(timer);
+  };
+}
+
+// ============================================================================
+// 6. CUSTOMER REVIEWS DATABASE
+// ============================================================================
+export function subscribeReviews(onUpdate: (reviews: CustomerReview[]) => void): () => void {
+  reviewListeners.add(onUpdate);
+  void notifyReviewListeners();
+  const timer = window.setInterval(() => {
+    if (document.visibilityState === "visible" && pgConfiguredStatus !== false) {
+      void notifyReviewListeners();
+    }
+  }, 30_000);
+
+  return () => {
+    reviewListeners.delete(onUpdate);
+    window.clearInterval(timer);
+  };
+}
+
+export async function saveReviewDoc(review: CustomerReview): Promise<void> {
+  await apiFetch("/api/db/reviews", {
+    method: "POST",
+    tokenMode: "admin",
+    body: JSON.stringify(review),
+  });
+  void notifyReviewListeners();
+}
+
+export async function deleteReviewDoc(reviewId: string): Promise<void> {
+  await apiFetch(`/api/db/reviews/${encodeURIComponent(reviewId)}`, {
+    method: "DELETE",
+    tokenMode: "admin",
+  });
+  void notifyReviewListeners();
+}
