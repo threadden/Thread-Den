@@ -17,10 +17,19 @@
   [headers.values]
     Cache-Control = "public, max-age=31536000, immutable"
 
+
+# Allow API requests to reach the Netlify Server
+[[redirects]]
+  from = "/api/*"
+  to = "/api/:splat"
+  status = 200
+
+# React frontend fallback
 [[redirects]]
   from = "/*"
   to = "/index.html"
   status = 200
+
 
 [build.environment]
   NODE_VERSION = "24"
