@@ -1,29 +1,44 @@
 import { Product, UserProfile, Order, CustomerReview } from "./types";
 
 // ============================================================================
-// In-Memory Session Token Store (Never stored in localStorage/sessionStorage)
+// Session State (HTTP-Only Cookies on Backend + Optional In-Memory Bearer)
+// Never stored in localStorage/sessionStorage
 // ============================================================================
 let customerAuthToken: string | null = null;
 let adminAuthToken: string | null = null;
+let hasRestoredCustomerSession = false;
+let hasRestoredAdminSession = false;
 let pgConfiguredStatus: boolean | null = null;
 
 export function clearCustomerToken(): void {
   customerAuthToken = null;
+  hasRestoredCustomerSession = false;
+  void fetch("/api/db/auth/logout", {
+    method: "POST",
+    credentials: "include",
+    headers: { "X-Requested-With": "XMLHttpRequest" },
+  }).catch(() => {});
   notifyOrderListeners();
 }
 
 export function clearAdminToken(): void {
   adminAuthToken = null;
+  hasRestoredAdminSession = false;
+  void fetch("/api/db/admin/logout", {
+    method: "POST",
+    credentials: "include",
+    headers: { "X-Requested-With": "XMLHttpRequest" },
+  }).catch(() => {});
   notifyOrderListeners();
   notifyUserListeners();
 }
 
 export function hasCustomerToken(): boolean {
-  return Boolean(customerAuthToken);
+  return Boolean(customerAuthToken || hasRestoredCustomerSession);
 }
 
 export function hasAdminToken(): boolean {
-  return Boolean(adminAuthToken);
+  return Boolean(adminAuthToken || hasRestoredAdminSession);
 }
 
 export class DbUnconfiguredError extends Error {
@@ -55,16 +70,12 @@ export function normalizePhone(phone: string): string {
   return (phone || "").replace(/[^0-9]/g, "");
 }
 
-async function apiFetch<T>(
-  url: string,
-  options: RequestInit & { tokenMode?: "customer" | "admin" | "any" | "none" } = {}
-): Promise<T> {
-  const { tokenMode = "none", headers: customHeaders, ...rest } = options;
-
+export function getAuthHeaders(
+  tokenMode: "customer" | "admin" | "any" | "none" = "customer"
+): Record<string, string> {
   const headers: Record<string, string> = {
     Accept: "application/json",
-    ...(rest.body ? { "Content-Type": "application/json" } : {}),
-    ...((customHeaders as Record<string, string>) || {}),
+    "X-Requested-With": "XMLHttpRequest",
   };
 
   let token: string | null = null;
@@ -75,9 +86,24 @@ async function apiFetch<T>(
   if (token) {
     headers["Authorization"] = `Bearer ${token}`;
   }
+  return headers;
+}
+
+async function apiFetch<T>(
+  url: string,
+  options: RequestInit & { tokenMode?: "customer" | "admin" | "any" | "none" } = {}
+): Promise<T> {
+  const { tokenMode = "none", headers: customHeaders, ...rest } = options;
+
+  const headers: Record<string, string> = {
+    ...getAuthHeaders(tokenMode),
+    ...(rest.body ? { "Content-Type": "application/json" } : {}),
+    ...((customHeaders as Record<string, string>) || {}),
+  };
 
   const res = await fetch(url, {
     ...rest,
+    credentials: "include",
     cache: "no-store",
     headers,
   });
@@ -96,7 +122,7 @@ async function apiFetch<T>(
     pgConfiguredStatus = false;
     throw new DbUnconfiguredError(
       data?.error ||
-        "PostgreSQL database is not configured yet. Add PGHOST, PGPORT, PGDATABASE, PGUSER, PGPASSWORD in Settings → Secrets."
+        "PostgreSQL database is not configured yet. Add DATABASE_URL or PGHOST, PGPORT, PGDATABASE, PGUSER, PGPASSWORD in Settings → Secrets."
     );
   }
 
@@ -128,7 +154,7 @@ async function notifyProductListeners(): Promise<void> {
 
 async function notifyOrderListeners(): Promise<void> {
   if (orderListeners.size === 0) return;
-  if (!adminAuthToken && !customerAuthToken) {
+  if (!hasAdminToken() && !hasCustomerToken()) {
     return;
   }
   try {
@@ -146,7 +172,7 @@ async function notifyOrderListeners(): Promise<void> {
 }
 
 async function notifyUserListeners(): Promise<void> {
-  if (userListeners.size === 0 || !adminAuthToken) return;
+  if (userListeners.size === 0 || !hasAdminToken()) return;
   try {
     const data = await apiFetch<{ users: UserProfile[] }>("/api/db/users", {
       tokenMode: "admin",
@@ -176,7 +202,7 @@ async function notifyReviewListeners(): Promise<void> {
 }
 
 // ============================================================================
-// 1. DATABASE CONNECTION TEST
+// 1. DATABASE CONNECTION TEST & SESSION RESTORATION
 // ============================================================================
 export async function testDbConnection(): Promise<boolean> {
   try {
@@ -185,6 +211,42 @@ export async function testDbConnection(): Promise<boolean> {
     return Boolean(data.ok);
   } catch {
     return false;
+  }
+}
+
+export async function restoreAuthSession(): Promise<{
+  configured: boolean;
+  customer: UserProfile | null;
+  isAdmin: boolean;
+  adminUsername: string | null;
+}> {
+  try {
+    const data = await apiFetch<{
+      configured: boolean;
+      customer: UserProfile | null;
+      isAdmin: boolean;
+      adminUsername: string | null;
+    }>("/api/db/auth/session", { tokenMode: "any" });
+
+    pgConfiguredStatus = Boolean(data.configured);
+    hasRestoredCustomerSession = Boolean(data.customer);
+    hasRestoredAdminSession = Boolean(data.isAdmin);
+
+    if (hasRestoredCustomerSession || hasRestoredAdminSession) {
+      void notifyOrderListeners();
+    }
+    if (hasRestoredAdminSession) {
+      void notifyUserListeners();
+    }
+
+    return data;
+  } catch {
+    return {
+      configured: false,
+      customer: null,
+      isAdmin: false,
+      adminUsername: null,
+    };
   }
 }
 
@@ -201,6 +263,7 @@ export async function loginCustomerAccount(
     body: JSON.stringify({ identifier, password, loginMethod }),
   });
   customerAuthToken = data.token;
+  hasRestoredCustomerSession = true;
   void notifyOrderListeners();
   return data.user;
 }
@@ -217,12 +280,13 @@ export async function signupCustomerAccount(payload: {
     body: JSON.stringify(payload),
   });
   customerAuthToken = data.token;
+  hasRestoredCustomerSession = true;
   void notifyOrderListeners();
   return data.user;
 }
 
 export async function getUserProfile(): Promise<UserProfile | null> {
-  if (!customerAuthToken) return null;
+  if (!hasCustomerToken()) return null;
   try {
     const data = await apiFetch<{ user: UserProfile }>("/api/db/auth/me", {
       tokenMode: "customer",
@@ -254,6 +318,24 @@ export async function saveUserProfile(user: UserProfile): Promise<UserProfile> {
   return data.user;
 }
 
+export async function updateUserWishlist(
+  userId: string,
+  wishlistProductIds: string[]
+): Promise<string[]> {
+  if (!hasCustomerToken() && !hasAdminToken()) {
+    return wishlistProductIds;
+  }
+  const data = await apiFetch<{ wishlistProductIds: string[] }>(
+    `/api/db/users/${encodeURIComponent(userId)}/wishlist`,
+    {
+      method: "PATCH",
+      tokenMode: "any",
+      body: JSON.stringify({ wishlistProductIds }),
+    }
+  );
+  return Array.isArray(data.wishlistProductIds) ? data.wishlistProductIds : wishlistProductIds;
+}
+
 export async function purgeAllCustomerAccounts(): Promise<number> {
   const data = await apiFetch<{ deletedCount: number }>("/api/db/users", {
     method: "DELETE",
@@ -265,11 +347,11 @@ export async function purgeAllCustomerAccounts(): Promise<number> {
 
 export function subscribeUsers(onUpdate: (users: UserProfile[]) => void): () => void {
   userListeners.add(onUpdate);
-  if (adminAuthToken) {
+  if (hasAdminToken()) {
     void notifyUserListeners();
   }
   const timer = window.setInterval(() => {
-    if (document.visibilityState === "visible" && adminAuthToken && pgConfiguredStatus !== false) {
+    if (document.visibilityState === "visible" && hasAdminToken() && pgConfiguredStatus !== false) {
       void notifyUserListeners();
     }
   }, 20_000);
@@ -312,6 +394,7 @@ export async function claimAdminAccount(
       body: JSON.stringify({ username: username.trim(), password }),
     });
     adminAuthToken = data.token;
+    hasRestoredAdminSession = true;
     void notifyOrderListeners();
     void notifyUserListeners();
     return { ok: true };
@@ -333,6 +416,7 @@ export async function verifyAdminCredentials(
       body: JSON.stringify({ username: username.trim(), password }),
     });
     adminAuthToken = data.token;
+    hasRestoredAdminSession = true;
     void notifyOrderListeners();
     void notifyUserListeners();
     return { ok: true };
@@ -410,8 +494,8 @@ export function subscribeProducts(onUpdate: (products: Product[]) => void): () =
 // 5. ORDERS DATABASE
 // ============================================================================
 export async function saveOrderDoc(order: Order): Promise<Order | null> {
-  if (!adminAuthToken && !customerAuthToken) return null;
-  const data = await apiFetch<{ order: Order }>("/api/db/orders", {
+  if (!hasAdminToken() && !hasCustomerToken()) return null;
+  const data = await apiFetch<{ order: Order; duplicate?: boolean }>("/api/db/orders", {
     method: "POST",
     tokenMode: "any",
     body: JSON.stringify(order),
@@ -425,7 +509,7 @@ export async function updateOrderDoc(
   orderId: string,
   patch: Partial<Pick<Order, "status" | "dispatchStatus" | "trackingNumber" | "carrier" | "estimatedDelivery">>
 ): Promise<Order | null> {
-  if (!adminAuthToken && !customerAuthToken) return null;
+  if (!hasAdminToken() && !hasCustomerToken()) return null;
   const data = await apiFetch<{ order: Order }>(
     `/api/db/orders/${encodeURIComponent(orderId)}`,
     {
@@ -441,15 +525,33 @@ export async function updateOrderDoc(
   return data.order;
 }
 
+export async function verifyOrderPaymentAdmin(
+  orderId: string,
+  transactionReference?: string
+): Promise<Order> {
+  const data = await apiFetch<{ order: Order }>(
+    `/api/db/admin/orders/${encodeURIComponent(orderId)}/verify-payment`,
+    {
+      method: "POST",
+      tokenMode: "admin",
+      body: JSON.stringify({
+        transactionReference: transactionReference?.trim() || undefined,
+      }),
+    }
+  );
+  void notifyOrderListeners();
+  return data.order;
+}
+
 export function subscribeOrders(onUpdate: (orders: Order[]) => void): () => void {
   orderListeners.add(onUpdate);
-  if (adminAuthToken || customerAuthToken) {
+  if (hasAdminToken() || hasCustomerToken()) {
     void notifyOrderListeners();
   }
   const timer = window.setInterval(() => {
     if (
       document.visibilityState === "visible" &&
-      (adminAuthToken || customerAuthToken) &&
+      (hasAdminToken() || hasCustomerToken()) &&
       pgConfiguredStatus !== false
     ) {
       void notifyOrderListeners();
@@ -483,7 +585,7 @@ export function subscribeReviews(onUpdate: (reviews: CustomerReview[]) => void):
 export async function saveReviewDoc(review: CustomerReview): Promise<void> {
   await apiFetch("/api/db/reviews", {
     method: "POST",
-    tokenMode: "admin",
+    tokenMode: "any",
     body: JSON.stringify(review),
   });
   void notifyReviewListeners();

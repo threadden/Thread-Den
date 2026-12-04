@@ -16,6 +16,7 @@ const moduleDirname = path.dirname(moduleFilename);
 
 const app = express();
 
+app.set("trust proxy", 1);
 app.disable("x-powered-by");
 
 // Security headers (CSP, X-Content-Type-Options, X-Frame-Options, Referrer-Policy, Permissions-Policy)
@@ -68,8 +69,12 @@ app.use((req, res, next) => {
 });
 
 // Scoped JSON body limits: 10mb only for image/PDF upload routes, 1mb everywhere else
-const defaultJsonParser = express.json({ limit: "1mb" });
-const largeJsonParser = express.json({ limit: "10mb" });
+// Capture rawBody buffer so Razorpay webhook HMAC verification checks exact payload bytes
+const captureRawBody = (req: express.Request, _res: express.Response, buf: Buffer) => {
+  (req as express.Request & { rawBody?: Buffer }).rawBody = buf;
+};
+const defaultJsonParser = express.json({ limit: "1mb", verify: captureRawBody });
+const largeJsonParser = express.json({ limit: "10mb", verify: captureRawBody });
 app.use((req, res, next) => {
   const needsLargeBody =
     req.path.startsWith("/api/stylist") || req.path.startsWith("/api/notifications");

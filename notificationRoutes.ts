@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import express from "express";
 import nodemailer from "nodemailer";
 import {
@@ -5,6 +6,13 @@ import {
   getPublicBaseUrl,
   PdfOrderPayload,
 } from "./pdfInvoice";
+import {
+  ensurePgSchema,
+  isPostgresConfigured,
+  passesCsrfCheck,
+  resolveAuthFromRequest,
+} from "./pgDb";
+import { processOutboxJobForOrder } from "./fulfillmentOutbox";
 
 export interface DispatchOrderItem {
   productId: string;
@@ -17,8 +25,16 @@ export interface DispatchOrderItem {
 
 export interface DispatchOrderPayload extends PdfOrderPayload {}
 
+export type DeliveryStatus =
+  | "in_flight"
+  | "delivered"
+  | "failed"
+  | "fallback"
+  | "uncertain";
+
 export interface ChannelDispatchResult {
   channel: "whatsapp" | "sms" | "email" | "bill_email";
+  status?: DeliveryStatus;
   delivered: boolean;
   mode: "api" | "fallback_link";
   provider: string;
@@ -156,13 +172,20 @@ function hasSmsConfig(): boolean {
   return hasTwilioSms || hasFast2Sms;
 }
 
+function getOrderPaymentState(order: DispatchOrderPayload) {
+  const isCod = order.paymentChannel === "cod";
+  const isPaid = order.paymentStatus === "paid";
+  const isPendingVerification = !isCod && !isPaid;
+  return { isCod, isPaid, isPendingVerification };
+}
+
 function buildWhatsAppBillText(
   order: DispatchOrderPayload,
   currencySymbol: string,
   brandName: string,
   pdfUrl?: string
 ): string {
-  const isCod = order.paymentChannel === "cod" || order.paymentStatus === "unpaid";
+  const { isCod, isPendingVerification } = getOrderPaymentState(order);
   const billNo = order.billNumber || `BILL-${order.id}`;
   const itemLines = order.items
     .map(
@@ -171,17 +194,27 @@ function buildWhatsAppBillText(
     )
     .join("\n");
 
+  const headerStatus = isCod
+    ? "COD ORDER CONFIRMED"
+    : isPendingVerification
+    ? "ORDER RECEIVED — PAYMENT PENDING VERIFICATION"
+    : "RAZORPAY PAYMENT CONFIRMED";
+
+  const amountLine = isCod
+    ? `Amount Payable on Delivery: ${currencySymbol}${order.totalAmount.toLocaleString()} (Cash on Delivery)`
+    : isPendingVerification
+    ? `Amount Due (Pending Verification): ${currencySymbol}${order.totalAmount.toLocaleString()} (${
+        order.paymentMethod || "UPI / Online"
+      })`
+    : `Amount Paid: ${currencySymbol}${order.totalAmount.toLocaleString()} (${
+        order.paymentMethod || "Razorpay Gateway"
+      })`;
+
   return [
-    `*${brandName.toUpperCase()} — ${
-      isCod ? "COD ORDER CONFIRMED" : "RAZORPAY PAYMENT CONFIRMED"
-    }*`,
+    `*${brandName.toUpperCase()} — ${headerStatus}*`,
     `Order ID: ${order.id}`,
     `Invoice / Bill No: ${billNo}`,
-    isCod
-      ? `Amount Payable on Delivery: ${currencySymbol}${order.totalAmount.toLocaleString()} (Cash on Delivery)`
-      : `Amount Paid: ${currencySymbol}${order.totalAmount.toLocaleString()} (${
-          order.paymentMethod || "Razorpay Gateway"
-        })`,
+    amountLine,
     ...(order.razorpayPaymentId
       ? [`Razorpay Payment ID: ${order.razorpayPaymentId}`]
       : []),
@@ -216,12 +249,16 @@ function buildSmsText(
   currencySymbol: string,
   brandName: string
 ): string {
-  const isCod = order.paymentChannel === "cod" || order.paymentStatus === "unpaid";
+  const { isCod, isPendingVerification } = getOrderPaymentState(order);
   const billNo = order.billNumber || `BILL-${order.id}`;
   const itemsCount = order.items.reduce((sum, i) => sum + i.quantity, 0);
-  return isCod
-    ? `${brandName}: Order ${order.id} CONFIRMED (COD)! Payable on delivery: ${currencySymbol}${order.totalAmount.toLocaleString()} (${itemsCount} item${itemsCount === 1 ? "" : "s"}). PDF Bill ${billNo} sent to ${order.customerEmail || "your email"}.`
-    : `${brandName}: Order ${order.id} CONFIRMED via Razorpay! ${currencySymbol}${order.totalAmount.toLocaleString()} (${itemsCount} item${itemsCount === 1 ? "" : "s"}). Pay ID: ${order.razorpayPaymentId || order.transactionId || "VERIFIED"}. PDF Bill ${billNo} sent to ${order.customerEmail || "your email"} & WhatsApp.`;
+  if (isCod) {
+    return `${brandName}: Order ${order.id} CONFIRMED (COD)! Payable on delivery: ${currencySymbol}${order.totalAmount.toLocaleString()} (${itemsCount} item${itemsCount === 1 ? "" : "s"}). PDF Bill ${billNo} sent to ${order.customerEmail || "your email"}.`;
+  }
+  if (isPendingVerification) {
+    return `${brandName}: Order ${order.id} received (${currencySymbol}${order.totalAmount.toLocaleString()}). Payment verification pending${order.transactionId ? ` (Ref: ${order.transactionId})` : ""}. Bill ${billNo} generated.`;
+  }
+  return `${brandName}: Order ${order.id} CONFIRMED via Razorpay! ${currencySymbol}${order.totalAmount.toLocaleString()} (${itemsCount} item${itemsCount === 1 ? "" : "s"}). Pay ID: ${order.razorpayPaymentId || order.transactionId || "VERIFIED"}. PDF Bill ${billNo} sent to ${order.customerEmail || "your email"} & WhatsApp.`;
 }
 
 function buildPlainTextBill(
@@ -233,7 +270,7 @@ function buildPlainTextBill(
   const deliveryFee = order.deliveryMethod === "delivery" ? 100 : 0;
   const subtotal = Math.max(0, order.totalAmount - deliveryFee);
   const gstIncluded = Math.round(order.totalAmount * 0.0476);
-  const isCod = order.paymentChannel === "cod" || order.paymentStatus === "unpaid";
+  const { isCod, isPendingVerification } = getOrderPaymentState(order);
   const billNo = order.billNumber || `BILL-${order.id}`;
 
   const lines = [
@@ -255,6 +292,8 @@ function buildPlainTextBill(
     `Payment Status:     ${
       isCod
         ? "CASH ON DELIVERY — PAYABLE AT DOORSTEP"
+        : isPendingVerification
+        ? "PAYMENT PENDING VERIFICATION — UNPAID"
         : "RAZORPAY GATEWAY CONFIRMED — PAID"
     }`,
     ...(pdfUrl ? [`PDF Invoice Link:   ${pdfUrl}`] : []),
@@ -299,7 +338,13 @@ function buildPlainTextBill(
     `Subtotal:           ${currencySymbol}${subtotal.toLocaleString()}`,
     `Delivery Charges:   ${deliveryFee > 0 ? `${currencySymbol}${deliveryFee}` : "Free"}`,
     `GST (5% Included):  ${currencySymbol}${gstIncluded.toLocaleString()}`,
-    `${isCod ? "Total COD Due:" : "Grand Total Paid:"}   ${currencySymbol}${order.totalAmount.toLocaleString()}`,
+    `${
+      isCod
+        ? "Total COD Due:"
+        : isPendingVerification
+        ? "Total Due (Pending):"
+        : "Grand Total Paid:"
+    }   ${currencySymbol}${order.totalAmount.toLocaleString()}`,
     "",
     "====================================================",
     `Thank you for shopping at ${brandName}!`,
@@ -331,15 +376,21 @@ function buildConfirmationEmailHtml(
     )
     .join("");
 
-  const isCod = order.paymentChannel === "cod" || order.paymentStatus === "unpaid";
+  const { isCod, isPendingVerification } = getOrderPaymentState(order);
   const billNo = order.billNumber || `BILL-${order.id}`;
 
   return `
   <div style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;background:#f4f4f5;padding:24px;">
     <div style="max-width:600px;margin:0 auto;background:#ffffff;border-radius:16px;border:1px solid #e4e4e7;overflow:hidden;">
       <div style="background:#09090b;color:#ffffff;padding:24px;text-align:center;">
-        <div style="font-size:11px;letter-spacing:2px;color:#34d399;text-transform:uppercase;font-weight:700;">${
-          isCod ? "COD Order Confirmed" : "Razorpay Gateway Verified"
+        <div style="font-size:11px;letter-spacing:2px;color:${
+          isCod || isPendingVerification ? "#fbbf24" : "#34d399"
+        };text-transform:uppercase;font-weight:700;">${
+          isCod
+            ? "COD Order Confirmed"
+            : isPendingVerification
+            ? "Order Received — Pending Verification"
+            : "Razorpay Gateway Verified"
         }</div>
         <h1 style="margin:8px 0 4px;font-size:22px;letter-spacing:1px;">${escapeHtml(brandName)}</h1>
         <p style="margin:0;font-size:12px;color:#a1a1aa;">Order #${escapeHtml(order.id)} • PDF Invoice #${escapeHtml(billNo)}</p>
@@ -349,6 +400,8 @@ function buildConfirmationEmailHtml(
         <p>${
           isCod
             ? `Your Cash on Delivery order of <strong>${escapeHtml(currencySymbol)}${order.totalAmount.toLocaleString()}</strong> is confirmed! Your official PDF invoice is attached.`
+            : isPendingVerification
+            ? `Your order of <strong>${escapeHtml(currencySymbol)}${order.totalAmount.toLocaleString()}</strong> has been placed and is awaiting merchant/gateway payment verification. Your invoice summary is attached.`
             : `Your Razorpay payment of <strong>${escapeHtml(currencySymbol)}${order.totalAmount.toLocaleString()}</strong> has been confirmed by the Razorpay gateway! Your official PDF tax invoice is attached.`
         }</p>
         <div style="background:#fafafa;border:1px solid #e4e4e7;border-radius:12px;padding:14px;font-size:12px;margin:16px 0;">
@@ -392,7 +445,8 @@ function buildPaymentBillEmailHtml(
   const deliveryFee = order.deliveryMethod === "delivery" ? 100 : 0;
   const subtotal = Math.max(0, order.totalAmount - deliveryFee);
   const gstIncluded = Math.round(order.totalAmount * 0.0476);
-  const isCod = order.paymentChannel === "cod" || order.paymentStatus === "unpaid";
+  const { isCod, isPendingVerification } = getOrderPaymentState(order);
+  const isUnpaidBadge = isCod || isPendingVerification;
   const billNo = order.billNumber || `BILL-${order.id}`;
 
   const itemRows = order.items
@@ -418,8 +472,14 @@ function buildPaymentBillEmailHtml(
       <div style="text-align:center;border-bottom:2px solid #f4f4f5;padding-bottom:18px;margin-bottom:18px;">
         <h1 style="margin:0;font-size:20px;letter-spacing:1.5px;text-transform:uppercase;color:#18181b;">${escapeHtml(brandName)}</h1>
         <p style="margin:4px 0 8px;font-size:12px;color:#71717a;">Official Tax Invoice &amp; PDF Payment Receipt</p>
-        <span style="display:inline-block;padding:4px 12px;background:${isCod ? "#fef3c7" : "#ecfdf5"};border:1px solid ${isCod ? "#fcd34d" : "#a7f3d0"};color:${isCod ? "#b45309" : "#047857"};border-radius:9999px;font-size:11px;font-weight:700;">
-          ${isCod ? "CASH ON DELIVERY — PAY AT DELIVERY" : "CONFIRMED BY RAZORPAY GATEWAY"}
+        <span style="display:inline-block;padding:4px 12px;background:${isUnpaidBadge ? "#fef3c7" : "#ecfdf5"};border:1px solid ${isUnpaidBadge ? "#fcd34d" : "#a7f3d0"};color:${isUnpaidBadge ? "#b45309" : "#047857"};border-radius:9999px;font-size:11px;font-weight:700;">
+          ${
+            isCod
+              ? "CASH ON DELIVERY — PAY AT DELIVERY"
+              : isPendingVerification
+              ? "PAYMENT PENDING VERIFICATION — UNPAID"
+              : "CONFIRMED BY RAZORPAY GATEWAY"
+          }
         </span>
       </div>
 
@@ -489,7 +549,13 @@ function buildPaymentBillEmailHtml(
           <span>${escapeHtml(currencySymbol)}${gstIncluded.toLocaleString()}</span>
         </div>
         <div style="display:flex;justify-content:space-between;font-size:16px;font-weight:800;color:#18181b;border-top:2px dashed #e4e4e7;padding-top:10px;">
-          <span>${isCod ? "TOTAL PAYABLE ON DELIVERY:" : "TOTAL PAID:"}</span>
+          <span>${
+            isCod
+              ? "TOTAL PAYABLE ON DELIVERY:"
+              : isPendingVerification
+              ? "TOTAL DUE (UNVERIFIED):"
+              : "TOTAL PAID:"
+          }</span>
           <span>${escapeHtml(currencySymbol)}${order.totalAmount.toLocaleString()}</span>
         </div>
       </div>
@@ -501,19 +567,404 @@ function buildPaymentBillEmailHtml(
   </div>`;
 }
 
+export type DeliveryChannel =
+  | "pdf_invoice"
+  | "whatsapp"
+  | "sms"
+  | "email"
+  | "bill_email";
+
+export interface QueryableDb {
+  query: (sql: string, params?: any[]) => Promise<{ rows: any[] }>;
+}
+
+export function mapDbOrderRowToDispatchPayload(row: any): DispatchOrderPayload {
+  return {
+    id: String(row.id),
+    customerName: String(row.customer_name || ""),
+    customerPhone: String(row.customer_phone || ""),
+    customerEmail: row.customer_email ? String(row.customer_email) : undefined,
+    customerAddress: row.customer_address ? String(row.customer_address) : undefined,
+    deliveryMethod: row.delivery_method === "pickup" ? "pickup" : "delivery",
+    items: Array.isArray(row.items) ? row.items : [],
+    totalAmount: Number(row.total_amount ?? 0),
+    status: String(row.status || "pending"),
+    createdAt: String(row.created_at || ""),
+    paymentChannel:
+      row.payment_channel === "cod"
+        ? "cod"
+        : row.payment_channel === "card"
+        ? "card"
+        : "upi",
+    paymentMethod: row.payment_method ? String(row.payment_method) : undefined,
+    paymentStatus: row.payment_status === "paid" ? "paid" : "unpaid",
+    transactionId: row.transaction_id ? String(row.transaction_id) : undefined,
+    billNumber: row.bill_number ? String(row.bill_number) : undefined,
+    razorpayOrderId: row.razorpay_order_id ? String(row.razorpay_order_id) : undefined,
+    razorpayPaymentId: row.razorpay_payment_id
+      ? String(row.razorpay_payment_id)
+      : undefined,
+    razorpaySignature: row.razorpay_signature
+      ? String(row.razorpay_signature)
+      : undefined,
+    razorpayMeUrl: row.razorpay_me_url ? String(row.razorpay_me_url) : undefined,
+    gatewayConfirmedAt: row.gateway_confirmed_at
+      ? String(row.gateway_confirmed_at)
+      : undefined,
+  };
+}
+
+export function normalizeOrderEventKey(
+  order: DispatchOrderPayload,
+  explicitEventKey?: string
+): string {
+  if (explicitEventKey && explicitEventKey.trim()) {
+    return explicitEventKey.trim().slice(0, 80);
+  }
+  const { isCod, isPendingVerification } = getOrderPaymentState(order);
+  if (isCod) return "cod_order_fulfillment";
+  if (isPendingVerification) return "pending_verify_dispatch";
+  return "paid_order_fulfillment";
+}
+
+function isRetryableHttpStatus(status: number): boolean {
+  return status >= 500 || status === 429 || status === 408;
+}
+
+function isUncertainTimeoutOrSocketReset(err: any): boolean {
+  const name = String(err?.name || "");
+  const code = String(err?.code || err?.cause?.code || "");
+  const msg = String(err?.message || "");
+  if (name === "TimeoutError" || name === "AbortError") return true;
+  if (code === "ECONNRESET" || code === "ETIMEDOUT" || code === "EPIPE") return true;
+  return /timeout|timed out|aborted|socket hang up|ECONNRESET|ETIMEDOUT/i.test(msg);
+}
+
+export type DeliveryClaimResult =
+  | { action: "proceed"; priorStatus?: DeliveryStatus }
+  | { action: "already_delivered"; row: any }
+  | { action: "uncertain_state"; row: any }
+  | { action: "in_flight_active"; row: any }
+  | { action: "skip_existing"; row: any };
+
+export async function claimChannelDeliveryOnDb(
+  db: QueryableDb,
+  params: {
+    orderId: string;
+    eventKey: string;
+    channel: DeliveryChannel;
+    recipient: string;
+    providerHint: string;
+    claimedBy: string;
+    forceResend?: boolean;
+    recoverUncertain?: boolean;
+    allowResendStaleReclaim?: boolean;
+    targetChannels?: DeliveryChannel[];
+  }
+): Promise<DeliveryClaimResult> {
+  if (params.targetChannels && !params.targetChannels.includes(params.channel)) {
+    const existingRes = await db.query(
+      `SELECT * FROM fulfillment_deliveries
+       WHERE order_id = $1 AND event_key = $2 AND channel = $3
+       LIMIT 1`,
+      [params.orderId, params.eventKey, params.channel]
+    );
+    return { action: "skip_existing", row: existingRes.rows[0] || null };
+  }
+
+  const id = `deliv_${crypto
+    .createHash("sha256")
+    .update(`${params.orderId}:${params.eventKey}:${params.channel}`)
+    .digest("hex")
+    .slice(0, 24)}`;
+
+  if (params.forceResend) {
+    const forceClaimRes = await db.query(
+      `INSERT INTO fulfillment_deliveries (
+        id, order_id, event_key, channel, status, recipient, provider, claimed_by, claimed_at, updated_at
+      ) VALUES (
+        $1, $2, $3, $4, 'in_flight', $5, $6, $7, NOW(), NOW()
+      )
+      ON CONFLICT (order_id, event_key, channel) DO UPDATE SET
+        status = 'in_flight',
+        recipient = EXCLUDED.recipient,
+        provider = EXCLUDED.provider,
+        claimed_by = EXCLUDED.claimed_by,
+        claimed_at = NOW(),
+        updated_at = NOW()
+      WHERE (
+        fulfillment_deliveries.status IN ('delivered', 'failed', 'fallback')
+        OR (
+          $8::boolean = TRUE
+          AND fulfillment_deliveries.status IN ('in_flight', 'uncertain')
+          AND (
+            fulfillment_deliveries.status = 'uncertain'
+            OR fulfillment_deliveries.claimed_at < NOW() - INTERVAL '30 seconds'
+          )
+        )
+      )
+      RETURNING *`,
+      [
+        id,
+        params.orderId,
+        params.eventKey,
+        params.channel,
+        params.recipient,
+        params.providerHint,
+        params.claimedBy,
+        Boolean(params.recoverUncertain),
+      ]
+    );
+
+    if (forceClaimRes.rows.length > 0) {
+      return { action: "proceed" };
+    }
+
+    const existingRes = await db.query(
+      `SELECT * FROM fulfillment_deliveries
+       WHERE order_id = $1 AND event_key = $2 AND channel = $3
+       LIMIT 1`,
+      [params.orderId, params.eventKey, params.channel]
+    );
+    const existing = existingRes.rows[0];
+    if (existing?.status === "uncertain") {
+      return { action: "uncertain_state", row: existing };
+    }
+    return { action: "in_flight_active", row: existing || null };
+  }
+
+  // Normal automated / retryable claim: fresh insert OR retry of confirmed failed/fallback records
+  const claimRes = await db.query(
+    `INSERT INTO fulfillment_deliveries (
+      id, order_id, event_key, channel, status, recipient, provider, claimed_by, claimed_at, updated_at
+    ) VALUES (
+      $1, $2, $3, $4, 'in_flight', $5, $6, $7, NOW(), NOW()
+    )
+    ON CONFLICT (order_id, event_key, channel) DO UPDATE SET
+      status = 'in_flight',
+      recipient = EXCLUDED.recipient,
+      provider = EXCLUDED.provider,
+      claimed_by = EXCLUDED.claimed_by,
+      claimed_at = NOW(),
+      updated_at = NOW()
+    WHERE fulfillment_deliveries.status IN ('failed', 'fallback')
+    RETURNING *`,
+    [
+      id,
+      params.orderId,
+      params.eventKey,
+      params.channel,
+      params.recipient,
+      params.providerHint,
+      params.claimedBy,
+    ]
+  );
+
+  if (claimRes.rows.length > 0) {
+    return { action: "proceed" };
+  }
+
+  const existingRes = await db.query(
+    `SELECT * FROM fulfillment_deliveries
+     WHERE order_id = $1 AND event_key = $2 AND channel = $3
+     LIMIT 1`,
+    [params.orderId, params.eventKey, params.channel]
+  );
+  const existing = existingRes.rows[0];
+  if (!existing) {
+    return { action: "in_flight_active", row: null };
+  }
+
+  if (existing.status === "delivered") {
+    return { action: "already_delivered", row: existing };
+  }
+
+  if (existing.status === "uncertain") {
+    return { action: "uncertain_state", row: existing };
+  }
+
+  if (existing.status === "in_flight") {
+    // Reclaim stale in_flight ONLY when provider supports deterministic Idempotency-Key (Resend)
+    if (params.allowResendStaleReclaim) {
+      const reclaimed = await db.query(
+        `UPDATE fulfillment_deliveries
+         SET claimed_by = $1,
+             claimed_at = NOW(),
+             updated_at = NOW()
+         WHERE order_id = $2
+           AND event_key = $3
+           AND channel = $4
+           AND status = 'in_flight'
+           AND claimed_at < NOW() - INTERVAL '2 minutes'
+         RETURNING *`,
+        [params.claimedBy, params.orderId, params.eventKey, params.channel]
+      );
+      if (reclaimed.rows.length > 0) {
+        return { action: "proceed", priorStatus: "in_flight" };
+      }
+      return { action: "in_flight_active", row: existing };
+    }
+
+    // For non-idempotent providers (WhatsApp, SMS, SMTP), promote stale in_flight (> 2m)
+    // to explicit 'uncertain' state rather than auto-resending duplicates.
+    const promoted = await db.query(
+      `UPDATE fulfillment_deliveries
+       SET status = 'uncertain',
+           reason = 'Previous worker crashed or timed out after provider handoff; requires admin recovery check to avoid duplicate sends.',
+           updated_at = NOW()
+       WHERE order_id = $1
+         AND event_key = $2
+         AND channel = $3
+         AND status = 'in_flight'
+         AND claimed_at < NOW() - INTERVAL '2 minutes'
+       RETURNING *`,
+      [params.orderId, params.eventKey, params.channel]
+    );
+    if (promoted.rows.length > 0) {
+      return { action: "uncertain_state", row: promoted.rows[0] };
+    }
+    return { action: "in_flight_active", row: existing };
+  }
+
+  return { action: "in_flight_active", row: existing };
+}
+
+async function claimChannelDelivery(params: {
+  orderId: string;
+  eventKey: string;
+  channel: DeliveryChannel;
+  recipient: string;
+  providerHint: string;
+  claimedBy: string;
+  forceResend?: boolean;
+  recoverUncertain?: boolean;
+  allowResendStaleReclaim?: boolean;
+  targetChannels?: DeliveryChannel[];
+}): Promise<DeliveryClaimResult> {
+  if (!isPostgresConfigured()) {
+    return { action: "proceed" };
+  }
+  const pool = await ensurePgSchema();
+  return claimChannelDeliveryOnDb(pool, params);
+}
+
+export async function completeChannelDeliveryOnDb(
+  db: QueryableDb,
+  params: {
+    orderId: string;
+    eventKey: string;
+    channel: DeliveryChannel;
+    claimedBy: string;
+    delivered: boolean;
+    transientFailure?: boolean;
+    uncertain?: boolean;
+    provider: string;
+    messageId?: string;
+    reason?: string;
+    fallbackUrl?: string;
+    pdfFilename?: string;
+    pdfUrl?: string;
+  }
+): Promise<{ updated: boolean; row: any | null }> {
+  const nextStatus: DeliveryStatus = params.delivered
+    ? "delivered"
+    : params.uncertain
+    ? "uncertain"
+    : params.transientFailure
+    ? "failed"
+    : "fallback";
+
+  const updateRes = await db.query(
+    `UPDATE fulfillment_deliveries
+     SET status = $1,
+         provider = $2,
+         provider_message_id = COALESCE($3, provider_message_id),
+         reason = $4,
+         fallback_url = COALESCE($5, fallback_url),
+         pdf_filename = COALESCE($6, pdf_filename),
+         pdf_url = COALESCE($7, pdf_url),
+         delivered_at = CASE WHEN $1 = 'delivered' THEN COALESCE(delivered_at, NOW()) ELSE delivered_at END,
+         updated_at = NOW()
+     WHERE order_id = $8
+       AND event_key = $9
+       AND channel = $10
+       AND status = 'in_flight'
+       AND claimed_by = $11
+     RETURNING *`,
+    [
+      nextStatus,
+      params.provider,
+      params.messageId || null,
+      params.delivered ? null : params.reason || null,
+      params.fallbackUrl || null,
+      params.pdfFilename || null,
+      params.pdfUrl || null,
+      params.orderId,
+      params.eventKey,
+      params.channel,
+      params.claimedBy,
+    ]
+  );
+
+  if (updateRes.rows.length > 0) {
+    return { updated: true, row: updateRes.rows[0] };
+  }
+
+  const currentRes = await db.query(
+    `SELECT * FROM fulfillment_deliveries
+     WHERE order_id = $1 AND event_key = $2 AND channel = $3
+     LIMIT 1`,
+    [params.orderId, params.eventKey, params.channel]
+  );
+  return { updated: false, row: currentRes.rows[0] || null };
+}
+
+async function completeChannelDelivery(params: {
+  orderId: string;
+  eventKey: string;
+  channel: DeliveryChannel;
+  claimedBy: string;
+  delivered: boolean;
+  transientFailure?: boolean;
+  uncertain?: boolean;
+  provider: string;
+  messageId?: string;
+  reason?: string;
+  fallbackUrl?: string;
+  pdfFilename?: string;
+  pdfUrl?: string;
+}): Promise<{ updated: boolean; row: any | null }> {
+  if (!isPostgresConfigured()) {
+    return { updated: true, row: null };
+  }
+  const pool = await ensurePgSchema();
+  return completeChannelDeliveryOnDb(pool, params);
+}
+
+interface ProviderSendOutcome {
+  delivered: boolean;
+  transientFailure?: boolean;
+  uncertain?: boolean;
+  provider: string;
+  messageId?: string;
+  reason?: string;
+}
+
 async function sendEmailViaProvider(params: {
   to: string;
   subject: string;
   text: string;
   html: string;
   brandName: string;
+  idempotencyKey?: string;
   attachment?: { filename: string; content: Buffer; contentType: string };
-}): Promise<{ delivered: boolean; provider: string; messageId?: string; reason?: string }> {
-  const { to, subject, text, html, brandName, attachment } = params;
+}): Promise<ProviderSendOutcome> {
+  const { to, subject, text, html, brandName, idempotencyKey, attachment } = params;
 
   if (!to || !to.includes("@")) {
     return {
       delivered: false,
+      transientFailure: false,
       provider: hasSmtpConfig() ? "SMTP" : hasResendConfig() ? "Resend" : "Mail Fallback",
       reason: "Customer email address is missing or invalid.",
     };
@@ -552,15 +1003,20 @@ async function sendEmailViaProvider(params: {
         messageId: info.messageId,
       };
     } catch (err: any) {
+      const uncertain = isUncertainTimeoutOrSocketReset(err);
       return {
         delivered: false,
+        transientFailure: !uncertain,
+        uncertain,
         provider: "SMTP (Nodemailer PDF)",
-        reason: err?.message || "SMTP delivery failed",
+        reason: uncertain
+          ? `SMTP connection timed out/reset after handoff (${err?.message || "timeout"}); marked uncertain to prevent duplicate email.`
+          : err?.message || "SMTP delivery failed",
       };
     }
   }
 
-  // Option 2: Resend API with base64 PDF attachment
+  // Option 2: Resend API with base64 PDF attachment & Idempotency-Key deduplication
   if (hasResendConfig()) {
     try {
       const fromAddress =
@@ -583,12 +1039,17 @@ async function sendEmailViaProvider(params: {
         ];
       }
 
+      const headers: Record<string, string> = {
+        Authorization: `Bearer ${process.env.RESEND_API_KEY}`,
+        "Content-Type": "application/json",
+      };
+      if (idempotencyKey) {
+        headers["Idempotency-Key"] = idempotencyKey.slice(0, 255);
+      }
+
       const resp = await fetch("https://api.resend.com/emails", {
         method: "POST",
-        headers: {
-          Authorization: `Bearer ${process.env.RESEND_API_KEY}`,
-          "Content-Type": "application/json",
-        },
+        headers,
         body: JSON.stringify(bodyPayload),
         signal: AbortSignal.timeout(EXTERNAL_FETCH_TIMEOUT_MS),
       });
@@ -597,6 +1058,7 @@ async function sendEmailViaProvider(params: {
       if (!resp.ok) {
         return {
           delivered: false,
+          transientFailure: isRetryableHttpStatus(resp.status),
           provider: "Resend API (PDF)",
           reason: data?.message || `Resend error (${resp.status})`,
         };
@@ -608,8 +1070,11 @@ async function sendEmailViaProvider(params: {
         messageId: data?.id,
       };
     } catch (err: any) {
+      // With Idempotency-Key sent to Resend, retries with the same key remain deduplicated
       return {
         delivered: false,
+        transientFailure: Boolean(idempotencyKey) || !isUncertainTimeoutOrSocketReset(err),
+        uncertain: !idempotencyKey && isUncertainTimeoutOrSocketReset(err),
         provider: "Resend API (PDF)",
         reason: err?.message || "Resend request failed",
       };
@@ -618,6 +1083,7 @@ async function sendEmailViaProvider(params: {
 
   return {
     delivered: false,
+    transientFailure: false,
     provider: "Not Configured",
     reason:
       "Configure SMTP_HOST/SMTP_USER/SMTP_PASS or RESEND_API_KEY in Settings > Secrets for automatic PDF email delivery.",
@@ -630,7 +1096,7 @@ async function sendWhatsAppViaProvider(params: {
   pdfFilename?: string;
   pdfBuffer?: Buffer;
   pdfUrl?: string;
-}): Promise<{ delivered: boolean; provider: string; messageId?: string; reason?: string }> {
+}): Promise<ProviderSendOutcome> {
   const { recipientPhone, messageText, pdfFilename, pdfBuffer, pdfUrl } = params;
   const digits = normalizePhoneDigits(recipientPhone);
   const e164 = toE164(recipientPhone);
@@ -638,6 +1104,7 @@ async function sendWhatsAppViaProvider(params: {
   if (!digits) {
     return {
       delivered: false,
+      transientFailure: false,
       provider: "WhatsApp",
       reason: "Registered customer mobile number is missing.",
     };
@@ -672,6 +1139,7 @@ async function sendWhatsAppViaProvider(params: {
       if (!textResp.ok) {
         return {
           delivered: false,
+          transientFailure: isRetryableHttpStatus(textResp.status),
           provider: "Meta WhatsApp Cloud API",
           reason: textData?.error?.message || `Meta API error (${textResp.status})`,
         };
@@ -733,10 +1201,15 @@ async function sendWhatsAppViaProvider(params: {
         messageId: textData?.messages?.[0]?.id,
       };
     } catch (err: any) {
+      const uncertain = isUncertainTimeoutOrSocketReset(err);
       return {
         delivered: false,
+        transientFailure: !uncertain,
+        uncertain,
         provider: "Meta WhatsApp Cloud API",
-        reason: err?.message || "WhatsApp Cloud API call failed",
+        reason: uncertain
+          ? `Meta WhatsApp API timed out/reset mid-request (${err?.message || "timeout"}); marked uncertain to avoid duplicate sends.`
+          : err?.message || "WhatsApp Cloud API call failed",
       };
     }
   }
@@ -781,6 +1254,7 @@ async function sendWhatsAppViaProvider(params: {
       if (!resp.ok) {
         return {
           delivered: false,
+          transientFailure: isRetryableHttpStatus(resp.status),
           provider: "Twilio WhatsApp",
           reason: data?.message || `Twilio error (${resp.status})`,
         };
@@ -792,16 +1266,22 @@ async function sendWhatsAppViaProvider(params: {
         messageId: data?.sid,
       };
     } catch (err: any) {
+      const uncertain = isUncertainTimeoutOrSocketReset(err);
       return {
         delivered: false,
+        transientFailure: !uncertain,
+        uncertain,
         provider: "Twilio WhatsApp",
-        reason: err?.message || "Twilio WhatsApp call failed",
+        reason: uncertain
+          ? `Twilio WhatsApp API timed out/reset mid-request (${err?.message || "timeout"}); marked uncertain to avoid duplicate sends.`
+          : err?.message || "Twilio WhatsApp call failed",
       };
     }
   }
 
   return {
     delivered: false,
+    transientFailure: false,
     provider: "Not Configured",
     reason:
       "Configure WHATSAPP_CLOUD_TOKEN + WHATSAPP_PHONE_NUMBER_ID or TWILIO_WHATSAPP_FROM in Secrets for automated server WhatsApp dispatch.",
@@ -811,13 +1291,14 @@ async function sendWhatsAppViaProvider(params: {
 async function sendSmsViaProvider(
   recipientPhone: string,
   smsText: string
-): Promise<{ delivered: boolean; provider: string; messageId?: string; reason?: string }> {
+): Promise<ProviderSendOutcome> {
   const digits = normalizePhoneDigits(recipientPhone);
   const e164 = toE164(recipientPhone);
 
   if (!digits) {
     return {
       delivered: false,
+      transientFailure: false,
       provider: "SMS",
       reason: "Customer phone number is missing.",
     };
@@ -855,6 +1336,7 @@ async function sendSmsViaProvider(
       if (!resp.ok) {
         return {
           delivered: false,
+          transientFailure: isRetryableHttpStatus(resp.status),
           provider: "Twilio SMS",
           reason: data?.message || `Twilio SMS error (${resp.status})`,
         };
@@ -866,10 +1348,15 @@ async function sendSmsViaProvider(
         messageId: data?.sid,
       };
     } catch (err: any) {
+      const uncertain = isUncertainTimeoutOrSocketReset(err);
       return {
         delivered: false,
+        transientFailure: !uncertain,
+        uncertain,
         provider: "Twilio SMS",
-        reason: err?.message || "Twilio SMS call failed",
+        reason: uncertain
+          ? `Twilio SMS timed out/reset mid-request (${err?.message || "timeout"}); marked uncertain to avoid duplicate SMS.`
+          : err?.message || "Twilio SMS call failed",
       };
     }
   }
@@ -897,6 +1384,7 @@ async function sendSmsViaProvider(
       if (!resp.ok || data?.return === false) {
         return {
           delivered: false,
+          transientFailure: isRetryableHttpStatus(resp.status),
           provider: "Fast2SMS",
           reason: data?.message?.toString() || `Fast2SMS error (${resp.status})`,
         };
@@ -908,24 +1396,75 @@ async function sendSmsViaProvider(
         messageId: data?.request_id,
       };
     } catch (err: any) {
+      const uncertain = isUncertainTimeoutOrSocketReset(err);
       return {
         delivered: false,
+        transientFailure: !uncertain,
+        uncertain,
         provider: "Fast2SMS",
-        reason: err?.message || "Fast2SMS request failed",
+        reason: uncertain
+          ? `Fast2SMS timed out/reset mid-request (${err?.message || "timeout"}); marked uncertain to avoid duplicate SMS.`
+          : err?.message || "Fast2SMS request failed",
       };
     }
   }
 
   return {
     delivered: false,
+    transientFailure: false,
     provider: "Not Configured",
     reason:
       "Configure TWILIO_SMS_FROM (with Twilio SID/Token) or FAST2SMS_API_KEY in Secrets for automated SMS delivery.",
   };
 }
 
+function mapDeliveryRowToChannelResult(
+  channel: "whatsapp" | "sms" | "email" | "bill_email",
+  row: any,
+  fallbackRecipient: string,
+  fallbackUrl?: string,
+  fallbackNow?: string
+): ChannelDispatchResult {
+  const now = fallbackNow || new Date().toISOString();
+  const status: DeliveryStatus =
+    row?.status === "delivered" ||
+    row?.status === "failed" ||
+    row?.status === "fallback" ||
+    row?.status === "in_flight" ||
+    row?.status === "uncertain"
+      ? row.status
+      : "fallback";
+  const delivered = status === "delivered";
+
+  let reason = row?.reason ? String(row.reason) : undefined;
+  if (!reason && status === "uncertain") {
+    reason =
+      "Previous delivery attempt is uncertain (worker crashed or timed out mid-flight). Automatic retry suppressed; admin recovery required.";
+  } else if (!reason && status === "in_flight") {
+    reason = "Delivery is currently in progress by another worker.";
+  }
+
+  return {
+    channel,
+    status,
+    delivered,
+    mode: delivered ? "api" : "fallback_link",
+    provider: row?.provider || (status === "uncertain" ? "Uncertain (Guard)" : "Dispatch Guard"),
+    recipient: row?.recipient || fallbackRecipient,
+    reason: delivered ? undefined : reason,
+    messageId: row?.provider_message_id || undefined,
+    fallbackUrl: row?.fallback_url || fallbackUrl,
+    timestamp: row?.delivered_at
+      ? new Date(row.delivered_at).toISOString()
+      : row?.updated_at
+      ? new Date(row.updated_at).toISOString()
+      : now,
+  };
+}
+
 /**
  * Reusable core function: Generate PDF invoice + dispatch WhatsApp text (+PDF) to registered mobile + Email (+PDF attachment)
+ * Protected by durable per-channel idempotency and worker ownership (`claimed_by`) records in `fulfillment_deliveries`.
  */
 export async function dispatchOrderNotificationsToUser(params: {
   order: DispatchOrderPayload;
@@ -934,7 +1473,12 @@ export async function dispatchOrderNotificationsToUser(params: {
   baseUrl?: string;
   clientPdfBase64?: string;
   clientPdfFilename?: string;
-}): Promise<OrderDispatchResponse & { generatedBillText: string }> {
+  eventKey?: string;
+  forceResend?: boolean;
+  recoverUncertain?: boolean;
+  targetChannels?: DeliveryChannel[];
+  workerId?: string;
+}): Promise<OrderDispatchResponse & { generatedBillText: string; retryableErrors: string[] }> {
   const {
     order,
     currencySymbol = "₹",
@@ -942,15 +1486,32 @@ export async function dispatchOrderNotificationsToUser(params: {
     baseUrl = getPublicBaseUrl(),
     clientPdfBase64,
     clientPdfFilename,
+    forceResend = false,
+    recoverUncertain = false,
+    targetChannels,
+    workerId = `worker_${process.pid}_${crypto.randomUUID()}`,
   } = params;
 
+  const eventKey = normalizeOrderEventKey(order, params.eventKey);
   const now = new Date().toISOString();
   const billNo = order.billNumber || `BILL-${order.id}`;
-  const isCod = order.paymentChannel === "cod" || order.paymentStatus === "unpaid";
-
+  const { isCod, isPendingVerification } = getOrderPaymentState(order);
   const clientBuffer = decodeSafeClientPdf(clientPdfBase64);
 
-  // 1. Store jsPDF invoice buffer (when supplied by client generateOrderPDF) or generate via PDFKit
+  // 1. Store/generate PDF invoice durably with worker ownership check
+  const pdfClaim = await claimChannelDelivery({
+    orderId: order.id,
+    eventKey,
+    channel: "pdf_invoice",
+    recipient: order.customerEmail || order.customerPhone || order.id,
+    providerHint: "PDFKit Invoice Store",
+    claimedBy: workerId,
+    forceResend,
+    recoverUncertain,
+    allowResendStaleReclaim: true,
+    targetChannels,
+  });
+
   const generatedPdf = await generateAndStorePdfBill({
     order: { ...order, billNumber: billNo },
     currencySymbol,
@@ -959,6 +1520,19 @@ export async function dispatchOrderNotificationsToUser(params: {
     overrideBuffer: clientBuffer,
     overrideFilename: clientPdfFilename,
   });
+
+  if (pdfClaim.action === "proceed") {
+    await completeChannelDelivery({
+      orderId: order.id,
+      eventKey,
+      channel: "pdf_invoice",
+      claimedBy: workerId,
+      delivered: true,
+      provider: "PDFKit Invoice Store",
+      pdfFilename: generatedPdf.filename,
+      pdfUrl: generatedPdf.pdfUrl,
+    });
+  }
 
   const customerDigits = normalizePhoneDigits(order.customerPhone);
   const whatsappText = buildWhatsAppBillText(
@@ -983,7 +1557,11 @@ export async function dispatchOrderNotificationsToUser(params: {
     : undefined;
 
   const confirmSubject = `${brandName} — ${
-    isCod ? "COD Order Confirmed" : "Razorpay Payment Confirmed"
+    isCod
+      ? "COD Order Confirmed"
+      : isPendingVerification
+      ? "Order Received (Pending Verification)"
+      : "Razorpay Payment Confirmed"
   } (#${order.id})`;
   const billSubject = `${brandName} — Official PDF Tax Invoice ${billNo} (#${order.id})`;
 
@@ -998,104 +1576,403 @@ export async function dispatchOrderNotificationsToUser(params: {
       )}&body=${encodeURIComponent(billText)}`
     : undefined;
 
-  // 2. Dispatch WhatsApp (text + PDF link/doc), SMS, Confirmation Email (PDF attached), and Bill Email (PDF attached)
-  const [waResult, smsResult, emailResult, billResult] = await Promise.all([
-    sendWhatsAppViaProvider({
-      recipientPhone: order.customerPhone,
-      messageText: whatsappText,
+  const usesResendIdempotency = !hasSmtpConfig() && hasResendConfig();
+  const retryableErrors: string[] = [];
+
+  async function executeChannel<T extends "whatsapp" | "sms" | "email" | "bill_email">(
+    channel: T,
+    recipient: string,
+    providerHint: string,
+    fallbackUrl: string | undefined,
+    allowResendStaleReclaim: boolean,
+    sender: (useIdempotencyKey: boolean) => Promise<ProviderSendOutcome>
+  ): Promise<ChannelDispatchResult> {
+    const claim = await claimChannelDelivery({
+      orderId: order.id,
+      eventKey,
+      channel,
+      recipient,
+      providerHint,
+      claimedBy: workerId,
+      forceResend,
+      recoverUncertain,
+      allowResendStaleReclaim,
+      targetChannels,
+    });
+
+    if (
+      claim.action === "already_delivered" ||
+      claim.action === "uncertain_state" ||
+      claim.action === "in_flight_active" ||
+      claim.action === "skip_existing"
+    ) {
+      if (!claim.row) {
+        return {
+          channel,
+          status: claim.action === "uncertain_state" ? "uncertain" : "fallback",
+          delivered: false,
+          mode: "fallback_link",
+          provider: providerHint,
+          recipient,
+          fallbackUrl,
+          timestamp: now,
+        };
+      }
+      return mapDeliveryRowToChannelResult(channel, claim.row, recipient, fallbackUrl, now);
+    }
+
+    const useIdempotencyKey =
+      !forceResend || recoverUncertain || claim.priorStatus === "in_flight";
+    const sendRes = await sender(useIdempotencyKey);
+
+    const completion = await completeChannelDelivery({
+      orderId: order.id,
+      eventKey,
+      channel,
+      claimedBy: workerId,
+      delivered: sendRes.delivered,
+      transientFailure: sendRes.transientFailure,
+      uncertain: sendRes.uncertain,
+      provider: sendRes.provider,
+      messageId: sendRes.messageId,
+      reason: sendRes.reason,
+      fallbackUrl,
       pdfFilename: generatedPdf.filename,
-      pdfBuffer: generatedPdf.buffer,
       pdfUrl: generatedPdf.pdfUrl,
-    }),
-    sendSmsViaProvider(order.customerPhone, smsText),
-    sendEmailViaProvider({
-      to: order.customerEmail || "",
-      subject: confirmSubject,
-      text: billText,
-      html: buildConfirmationEmailHtml(
-        order,
-        currencySymbol,
-        brandName,
-        generatedPdf.pdfUrl
-      ),
-      brandName,
-      attachment: {
-        filename: generatedPdf.filename,
-        content: generatedPdf.buffer,
-        contentType: "application/pdf",
-      },
-    }),
-    sendEmailViaProvider({
-      to: order.customerEmail || "",
-      subject: billSubject,
-      text: billText,
-      html: buildPaymentBillEmailHtml(
-        order,
-        currencySymbol,
-        brandName,
-        generatedPdf.pdfUrl
-      ),
-      brandName,
-      attachment: {
-        filename: generatedPdf.filename,
-        content: generatedPdf.buffer,
-        contentType: "application/pdf",
-      },
-    }),
+    });
+
+    if (!completion.updated && completion.row) {
+      // Another worker took ownership while this worker was executing; return the authoritative DB row
+      return mapDeliveryRowToChannelResult(
+        channel,
+        completion.row,
+        recipient,
+        fallbackUrl,
+        now
+      );
+    }
+
+    if (!sendRes.delivered && sendRes.transientFailure && !sendRes.uncertain) {
+      retryableErrors.push(`${channel}: ${sendRes.reason || "Transient delivery error"}`);
+    }
+
+    const derivedStatus: DeliveryStatus = sendRes.delivered
+      ? "delivered"
+      : sendRes.uncertain
+      ? "uncertain"
+      : sendRes.transientFailure
+      ? "failed"
+      : "fallback";
+
+    return {
+      channel,
+      status: derivedStatus,
+      delivered: sendRes.delivered,
+      mode: sendRes.delivered ? "api" : "fallback_link",
+      provider: sendRes.provider,
+      recipient,
+      reason: sendRes.reason,
+      messageId: sendRes.messageId,
+      fallbackUrl,
+      timestamp: now,
+    };
+  }
+
+  // 2. Dispatch each channel under durable per-channel idempotency & worker ownership checks
+  const [whatsapp, sms, email, billEmail] = await Promise.all([
+    executeChannel(
+      "whatsapp",
+      order.customerPhone || "N/A",
+      "WhatsApp",
+      waFallbackUrl,
+      false,
+      () =>
+        sendWhatsAppViaProvider({
+          recipientPhone: order.customerPhone,
+          messageText: whatsappText,
+          pdfFilename: generatedPdf.filename,
+          pdfBuffer: generatedPdf.buffer,
+          pdfUrl: generatedPdf.pdfUrl,
+        })
+    ),
+    executeChannel(
+      "sms",
+      order.customerPhone || "N/A",
+      "SMS",
+      smsFallbackUrl,
+      false,
+      () => sendSmsViaProvider(order.customerPhone, smsText)
+    ),
+    executeChannel(
+      "email",
+      order.customerEmail || "Not provided",
+      hasSmtpConfig() ? "SMTP" : hasResendConfig() ? "Resend" : "Email",
+      confirmMailtoUrl,
+      usesResendIdempotency,
+      (useIdempotencyKey) =>
+        sendEmailViaProvider({
+          to: order.customerEmail || "",
+          subject: confirmSubject,
+          text: billText,
+          html: buildConfirmationEmailHtml(
+            order,
+            currencySymbol,
+            brandName,
+            generatedPdf.pdfUrl
+          ),
+          brandName,
+          idempotencyKey: useIdempotencyKey
+            ? `td:${order.id}:${eventKey}:email`
+            : undefined,
+          attachment: {
+            filename: generatedPdf.filename,
+            content: generatedPdf.buffer,
+            contentType: "application/pdf",
+          },
+        })
+    ),
+    executeChannel(
+      "bill_email",
+      order.customerEmail || "Not provided",
+      hasSmtpConfig() ? "SMTP" : hasResendConfig() ? "Resend" : "Email",
+      billMailtoUrl,
+      usesResendIdempotency,
+      (useIdempotencyKey) =>
+        sendEmailViaProvider({
+          to: order.customerEmail || "",
+          subject: billSubject,
+          text: billText,
+          html: buildPaymentBillEmailHtml(
+            order,
+            currencySymbol,
+            brandName,
+            generatedPdf.pdfUrl
+          ),
+          brandName,
+          idempotencyKey: useIdempotencyKey
+            ? `td:${order.id}:${eventKey}:bill_email`
+            : undefined,
+          attachment: {
+            filename: generatedPdf.filename,
+            content: generatedPdf.buffer,
+            contentType: "application/pdf",
+          },
+        })
+    ),
   ]);
 
   return {
     dispatchedAt: now,
     generatedBillText: billText,
+    retryableErrors,
     pdfGenerated: true,
     pdfFilename: generatedPdf.filename,
     pdfPath: generatedPdf.pdfPath,
     pdfUrl: generatedPdf.pdfUrl,
     whatsappText,
-    whatsapp: {
-      channel: "whatsapp",
-      delivered: waResult.delivered,
-      mode: waResult.delivered ? "api" : "fallback_link",
-      provider: waResult.provider,
-      recipient: order.customerPhone || "N/A",
-      reason: waResult.reason,
-      messageId: waResult.messageId,
-      fallbackUrl: waFallbackUrl,
-      timestamp: now,
-    },
-    sms: {
-      channel: "sms",
-      delivered: smsResult.delivered,
-      mode: smsResult.delivered ? "api" : "fallback_link",
-      provider: smsResult.provider,
-      recipient: order.customerPhone || "N/A",
-      reason: smsResult.reason,
-      messageId: smsResult.messageId,
-      fallbackUrl: smsFallbackUrl,
-      timestamp: now,
-    },
-    email: {
-      channel: "email",
-      delivered: emailResult.delivered,
-      mode: emailResult.delivered ? "api" : "fallback_link",
-      provider: emailResult.provider,
-      recipient: order.customerEmail || "Not provided",
-      reason: emailResult.reason,
-      messageId: emailResult.messageId,
-      fallbackUrl: confirmMailtoUrl,
-      timestamp: now,
-    },
-    billEmail: {
-      channel: "bill_email",
-      delivered: billResult.delivered,
-      mode: billResult.delivered ? "api" : "fallback_link",
-      provider: billResult.provider,
-      recipient: order.customerEmail || "Not provided",
-      reason: billResult.reason,
-      messageId: billResult.messageId,
-      fallbackUrl: billMailtoUrl,
-      timestamp: now,
-    },
+    whatsapp,
+    sms,
+    email,
+    billEmail,
+  };
+}
+
+/**
+ * Admin recovery helper for uncertain/in_flight deliveries (WhatsApp, SMS, SMTP, Email).
+ * Supports verifying delivery externally (`mark_delivered`), resetting (`mark_failed`), or explicitly re-sending (`resend`).
+ */
+export async function recoverUncertainDeliveriesForOrder(params: {
+  orderId: string;
+  resolution: "resend" | "mark_delivered" | "mark_failed";
+  channels?: DeliveryChannel[];
+  eventKey?: string;
+  note?: string;
+  baseUrl?: string;
+  adminUsername: string;
+}): Promise<{
+  orderId: string;
+  eventKey: string;
+  resolution: string;
+  updatedRows: any[];
+  dispatchStatus?: OrderDispatchResponse;
+}> {
+  const pool = await ensurePgSchema();
+  const ordRes = await pool.query("SELECT * FROM orders WHERE id = $1 LIMIT 1", [
+    params.orderId,
+  ]);
+  if (ordRes.rows.length === 0) {
+    throw new Error(`Order ${params.orderId} not found.`);
+  }
+
+  const canonicalOrder = mapDbOrderRowToDispatchPayload(ordRes.rows[0]);
+  const eventKey = normalizeOrderEventKey(canonicalOrder, params.eventKey);
+  const allowedChannels: DeliveryChannel[] = ["whatsapp", "sms", "email", "bill_email"];
+  const targetChannels: DeliveryChannel[] =
+    Array.isArray(params.channels) && params.channels.length > 0
+      ? params.channels.filter((c): c is DeliveryChannel => allowedChannels.includes(c))
+      : allowedChannels;
+
+  if (targetChannels.length === 0) {
+    throw new Error("No valid notification channels specified for recovery.");
+  }
+
+  if (params.resolution === "mark_delivered" || params.resolution === "mark_failed") {
+    const nextStatus = params.resolution === "mark_delivered" ? "delivered" : "failed";
+    const reasonText =
+      params.resolution === "mark_delivered"
+        ? null
+        : params.note ||
+          `Marked failed by admin (${params.adminUsername}) for retry.`;
+
+    const upd = await pool.query(
+      `UPDATE fulfillment_deliveries
+       SET status = $1,
+           reason = $2,
+           delivered_at = CASE WHEN $1 = 'delivered' THEN COALESCE(delivered_at, NOW()) ELSE delivered_at END,
+           claimed_by = $3,
+           updated_at = NOW()
+       WHERE order_id = $4
+         AND event_key = $5
+         AND channel = ANY($6::text[])
+         AND status IN ('uncertain', 'in_flight', 'failed')
+       RETURNING *`,
+      [
+        nextStatus,
+        reasonText,
+        `admin_recovery:${params.adminUsername}`,
+        params.orderId,
+        eventKey,
+        targetChannels,
+      ]
+    );
+
+    const allRows = await pool.query(
+      `SELECT * FROM fulfillment_deliveries
+       WHERE order_id = $1 AND event_key = $2`,
+      [params.orderId, eventKey]
+    );
+    const byChannel = new Map<string, any>(allRows.rows.map((r) => [String(r.channel), r]));
+    const existingDispatch =
+      ordRes.rows[0].dispatch_status && typeof ordRes.rows[0].dispatch_status === "object"
+        ? ordRes.rows[0].dispatch_status
+        : {};
+    const now = new Date().toISOString();
+
+    const refreshedDispatch: OrderDispatchResponse = {
+      dispatchedAt: existingDispatch.dispatchedAt || now,
+      pdfGenerated: Boolean(existingDispatch.pdfGenerated ?? true),
+      pdfFilename: existingDispatch.pdfFilename,
+      pdfPath: existingDispatch.pdfPath,
+      pdfUrl: existingDispatch.pdfUrl,
+      whatsapp: byChannel.has("whatsapp")
+        ? mapDeliveryRowToChannelResult(
+            "whatsapp",
+            byChannel.get("whatsapp"),
+            canonicalOrder.customerPhone || "N/A",
+            existingDispatch.whatsapp?.fallbackUrl,
+            now
+          )
+        : existingDispatch.whatsapp,
+      sms: byChannel.has("sms")
+        ? mapDeliveryRowToChannelResult(
+            "sms",
+            byChannel.get("sms"),
+            canonicalOrder.customerPhone || "N/A",
+            existingDispatch.sms?.fallbackUrl,
+            now
+          )
+        : existingDispatch.sms,
+      email: byChannel.has("email")
+        ? mapDeliveryRowToChannelResult(
+            "email",
+            byChannel.get("email"),
+            canonicalOrder.customerEmail || "Not provided",
+            existingDispatch.email?.fallbackUrl,
+            now
+          )
+        : existingDispatch.email,
+      billEmail: byChannel.has("bill_email")
+        ? mapDeliveryRowToChannelResult(
+            "bill_email",
+            byChannel.get("bill_email"),
+            canonicalOrder.customerEmail || "Not provided",
+            existingDispatch.billEmail?.fallbackUrl,
+            now
+          )
+        : existingDispatch.billEmail,
+    };
+
+    await pool.query(
+      `UPDATE orders SET dispatch_status = $1::jsonb, updated_at = NOW() WHERE id = $2`,
+      [JSON.stringify(refreshedDispatch), params.orderId]
+    );
+    await pool.query(
+      `UPDATE fulfillment_outbox SET result_json = $1::jsonb, updated_at = NOW() WHERE order_id = $2`,
+      [JSON.stringify(refreshedDispatch), params.orderId]
+    );
+
+    return {
+      orderId: params.orderId,
+      eventKey,
+      resolution: params.resolution,
+      updatedRows: upd.rows,
+      dispatchStatus: refreshedDispatch,
+    };
+  }
+
+  // resolution === "resend": atomically claim uncertain/stale in_flight channels as admin and re-dispatch
+  const workerToken = `admin_recover_${params.adminUsername}_${crypto.randomUUID()}`;
+  const response = await dispatchOrderNotificationsToUser({
+    order: canonicalOrder,
+    currencySymbol: "₹",
+    brandName: "THREAD DEN",
+    baseUrl: params.baseUrl || getPublicBaseUrl(),
+    eventKey,
+    forceResend: true,
+    recoverUncertain: true,
+    targetChannels,
+    workerId: workerToken,
+  });
+
+  const {
+    generatedBillText: _omitText,
+    whatsappText: _omitWa,
+    retryableErrors: _omitRetry,
+    ...compactDispatch
+  } = response;
+
+  await pool.query(
+    `UPDATE orders
+     SET dispatch_status = $1::jsonb,
+         pdf_url = COALESCE($2, pdf_url),
+         pdf_filename = COALESCE($3, pdf_filename),
+         updated_at = NOW()
+     WHERE id = $4`,
+    [
+      JSON.stringify(compactDispatch),
+      compactDispatch.pdfUrl || null,
+      compactDispatch.pdfFilename || null,
+      params.orderId,
+    ]
+  );
+  await pool.query(
+    `UPDATE fulfillment_outbox
+     SET result_json = $1::jsonb, updated_at = NOW()
+     WHERE order_id = $2`,
+    [JSON.stringify(compactDispatch), params.orderId]
+  );
+
+  const afterRows = await pool.query(
+    `SELECT * FROM fulfillment_deliveries WHERE order_id = $1 AND event_key = $2`,
+    [params.orderId, eventKey]
+  );
+
+  return {
+    orderId: params.orderId,
+    eventKey,
+    resolution: "resend",
+    updatedRows: afterRows.rows,
+    dispatchStatus: compactDispatch,
   };
 }
 
@@ -1138,36 +2015,208 @@ export function registerNotificationRoutes(app: express.Application) {
   });
 
   /**
-   * Generate PDF Invoice + Dispatch WhatsApp (to registered mobile), SMS, and Email (with PDF attachment)
+   * Secure Order Confirmation & PDF Invoice Dispatch Endpoint.
+   * - Requires authenticated customer owning the order OR authenticated administrator.
+   * - Never trusts client-supplied order objects; always loads canonical order from PostgreSQL.
+   * - Protects `forceResend` and admin resend flags against unauthenticated or cross-user abuse.
    */
   app.post("/api/notifications/order-dispatch", async (req, res) => {
     try {
-      const {
-        order,
-        currencySymbol = "₹",
-        brandName = "THREAD DEN",
-        clientPdfBase64,
-        clientPdfFilename,
-      } = req.body as {
-        order?: DispatchOrderPayload;
-        currencySymbol?: string;
-        brandName?: string;
-        clientPdfBase64?: string;
-        clientPdfFilename?: string;
-      };
-
-      if (!order || !order.id || !order.customerName) {
-        return res.status(400).json({ error: "Invalid order payload for dispatch." });
+      if (!isPostgresConfigured()) {
+        return res.status(503).json({
+          error:
+            "PostgreSQL database is not configured. Authenticated order dispatch requires PostgreSQL.",
+        });
       }
 
+      const body = (req.body || {}) as {
+        orderId?: string;
+        order?: { id?: string };
+        clientPdfBase64?: string;
+        clientPdfFilename?: string;
+        forceResend?: boolean;
+        adminResend?: boolean;
+        recoverUncertain?: boolean;
+      };
+
+      const adminRequested = Boolean(body.adminResend || body.recoverUncertain);
+      const { payload: auth, viaCookie } = resolveAuthFromRequest(
+        req,
+        adminRequested ? "admin" : "any"
+      );
+
+      if (!auth) {
+        return res.status(401).json({
+          error: adminRequested
+            ? "Administrator authentication required."
+            : "Customer or administrator authentication required.",
+        });
+      }
+      if (viaCookie && !passesCsrfCheck(req)) {
+        return res.status(403).json({ error: "Invalid request origin." });
+      }
+      if (adminRequested && auth.role !== "admin") {
+        return res.status(403).json({ error: "Administrator access required." });
+      }
+
+      const orderId = String(body.orderId || body.order?.id || "").trim();
+      if (!orderId) {
+        return res.status(400).json({ error: "Order ID is required." });
+      }
+
+      const pool = await ensurePgSchema();
+      const ordRes = await pool.query("SELECT * FROM orders WHERE id = $1 LIMIT 1", [
+        orderId,
+      ]);
+      if (ordRes.rows.length === 0) {
+        return res.status(404).json({ error: "Order not found." });
+      }
+
+      const ordRow = ordRes.rows[0];
+      if (auth.role !== "admin") {
+        if (!ordRow.user_id || String(ordRow.user_id) !== auth.sub) {
+          return res.status(403).json({
+            error: "You do not have permission to dispatch notifications for this order.",
+          });
+        }
+      }
+
+      const canonicalOrder = mapDbOrderRowToDispatchPayload(ordRow);
+      const currencySymbol = "₹";
+      const brandName = "THREAD DEN";
+      const baseUrl = getPublicBaseUrl(req);
+      const outboxJobId = `outbox_${canonicalOrder.id}`;
+      const eventKey = normalizeOrderEventKey(canonicalOrder);
+      const forceResend = Boolean(body.forceResend);
+      const recoverUncertain = Boolean(auth.role === "admin" && body.recoverUncertain);
+
+      if (!forceResend) {
+        const existingOutbox = await pool.query(
+          "SELECT status, result_json FROM fulfillment_outbox WHERE order_id = $1 LIMIT 1",
+          [canonicalOrder.id]
+        );
+        if (
+          existingOutbox.rows.length > 0 &&
+          existingOutbox.rows[0].status === "completed" &&
+          existingOutbox.rows[0].result_json
+        ) {
+          return res.json({
+            ...existingOutbox.rows[0].result_json,
+            duplicate: true,
+          });
+        }
+
+        if (ordRow.dispatch_status && typeof ordRow.dispatch_status === "object") {
+          return res.json({
+            ...ordRow.dispatch_status,
+            duplicate: true,
+          });
+        }
+
+        await pool.query(
+          `INSERT INTO fulfillment_outbox (
+            id, order_id, event_type, status, payload_json, next_retry_at, updated_at
+          ) VALUES (
+            $1, $2, $3, 'pending', $4::jsonb, NOW(), NOW()
+          )
+          ON CONFLICT (order_id) DO NOTHING`,
+          [
+            outboxJobId,
+            canonicalOrder.id,
+            eventKey,
+            JSON.stringify({ order: canonicalOrder, currencySymbol, brandName, baseUrl }),
+          ]
+        );
+
+        const outboxResult = await processOutboxJobForOrder(canonicalOrder.id, baseUrl, {
+          clientPdfBase64: body.clientPdfBase64,
+          clientPdfFilename: body.clientPdfFilename,
+        });
+        if (outboxResult) {
+          return res.json(outboxResult);
+        }
+
+        const latest = await pool.query(
+          "SELECT status, result_json, last_error FROM fulfillment_outbox WHERE order_id = $1 LIMIT 1",
+          [canonicalOrder.id]
+        );
+        if (latest.rows[0]?.result_json) {
+          return res.json({ ...latest.rows[0].result_json, duplicate: true });
+        }
+        if (latest.rows[0]?.status === "failed") {
+          return res.status(502).json({
+            error:
+              latest.rows[0].last_error ||
+              "Fulfillment notification delivery failed; retry scheduled.",
+          });
+        }
+        return res.json({
+          dispatchedAt: new Date().toISOString(),
+          queued: true,
+          duplicate: true,
+        });
+      }
+
+      // Authenticated customer/admin explicit manual resend on canonical PostgreSQL order
+      const manualWorkerId = `manual_${auth.role}_${process.pid}_${crypto.randomUUID()}`;
       const response = await dispatchOrderNotificationsToUser({
-        order,
+        order: canonicalOrder,
         currencySymbol,
         brandName,
-        baseUrl: getPublicBaseUrl(req),
-        clientPdfBase64,
-        clientPdfFilename,
+        baseUrl,
+        clientPdfBase64: body.clientPdfBase64,
+        clientPdfFilename: body.clientPdfFilename,
+        eventKey,
+        forceResend: true,
+        recoverUncertain,
+        workerId: manualWorkerId,
       });
+
+      const {
+        generatedBillText: _omitText,
+        whatsappText: _omitWa,
+        retryableErrors: _omitRetry,
+        ...compactDispatch
+      } = response;
+
+      await pool.query(
+        `INSERT INTO fulfillment_outbox (
+          id, order_id, event_type, status, payload_json, result_json, locked_at, locked_by, last_error, updated_at
+        ) VALUES (
+          $1, $2, $3, 'completed', $4::jsonb, $5::jsonb, NULL, NULL, NULL, NOW()
+        )
+        ON CONFLICT (order_id) DO UPDATE SET
+          event_type = EXCLUDED.event_type,
+          status = 'completed',
+          payload_json = EXCLUDED.payload_json,
+          result_json = EXCLUDED.result_json,
+          locked_at = NULL,
+          locked_by = NULL,
+          last_error = NULL,
+          updated_at = NOW()`,
+        [
+          outboxJobId,
+          canonicalOrder.id,
+          eventKey,
+          JSON.stringify({ order: canonicalOrder, currencySymbol, brandName, baseUrl }),
+          JSON.stringify(compactDispatch),
+        ]
+      );
+
+      await pool.query(
+        `UPDATE orders
+         SET dispatch_status = $1::jsonb,
+             pdf_url = COALESCE($2, pdf_url),
+             pdf_filename = COALESCE($3, pdf_filename),
+             updated_at = NOW()
+         WHERE id = $4`,
+        [
+          JSON.stringify(compactDispatch),
+          compactDispatch.pdfUrl || null,
+          compactDispatch.pdfFilename || null,
+          canonicalOrder.id,
+        ]
+      );
 
       return res.json(response);
     } catch (err: any) {
@@ -1179,61 +2228,125 @@ export function registerNotificationRoutes(app: express.Application) {
   });
 
   /**
-   * Dedicated endpoint to generate and mail/resend the official PDF Tax Invoice to customer's email ID
+   * Secure endpoint to generate and mail/resend the official PDF Tax Invoice to the order's canonical customer email.
+   * Requires customer order ownership or admin authentication; loads canonical order from PostgreSQL.
    */
   app.post("/api/notifications/send-bill", async (req, res) => {
     try {
-      const {
-        order,
-        currencySymbol = "₹",
-        brandName = "THREAD DEN",
-        clientPdfBase64,
-        clientPdfFilename,
-      } = req.body as {
-        order?: DispatchOrderPayload;
-        currencySymbol?: string;
-        brandName?: string;
+      if (!isPostgresConfigured()) {
+        return res.status(503).json({
+          error:
+            "PostgreSQL database is not configured. Bill resend requires PostgreSQL.",
+        });
+      }
+
+      const body = (req.body || {}) as {
+        orderId?: string;
+        order?: { id?: string };
         clientPdfBase64?: string;
         clientPdfFilename?: string;
       };
 
-      if (!order || !order.id) {
-        return res.status(400).json({ error: "Missing order payload." });
+      const { payload: auth, viaCookie } = resolveAuthFromRequest(req, "any");
+      if (!auth) {
+        return res.status(401).json({
+          error: "Customer or administrator authentication required.",
+        });
+      }
+      if (viaCookie && !passesCsrfCheck(req)) {
+        return res.status(403).json({ error: "Invalid request origin." });
       }
 
-      const now = new Date().toISOString();
-      const billNo = order.billNumber || `BILL-${order.id}`;
-      const baseUrl = getPublicBaseUrl(req);
-      const clientBuffer = decodeSafeClientPdf(clientPdfBase64);
+      const orderId = String(body.orderId || body.order?.id || "").trim();
+      if (!orderId) {
+        return res.status(400).json({ error: "Order ID is required." });
+      }
 
+      const pool = await ensurePgSchema();
+      const ordRes = await pool.query("SELECT * FROM orders WHERE id = $1 LIMIT 1", [
+        orderId,
+      ]);
+      if (ordRes.rows.length === 0) {
+        return res.status(404).json({ error: "Order not found." });
+      }
+
+      const ordRow = ordRes.rows[0];
+      if (auth.role !== "admin") {
+        if (!ordRow.user_id || String(ordRow.user_id) !== auth.sub) {
+          return res.status(403).json({
+            error: "You do not have permission to send invoices for this order.",
+          });
+        }
+      }
+
+      const canonicalOrder = mapDbOrderRowToDispatchPayload(ordRow);
+      const currencySymbol = "₹";
+      const brandName = "THREAD DEN";
+      const baseUrl = getPublicBaseUrl(req);
+      const eventKey = normalizeOrderEventKey(canonicalOrder);
+      const billNo = canonicalOrder.billNumber || `BILL-${canonicalOrder.id}`;
+      const workerId = `bill_resend_${auth.role}_${process.pid}_${crypto.randomUUID()}`;
+
+      const claim = await claimChannelDelivery({
+        orderId: canonicalOrder.id,
+        eventKey,
+        channel: "bill_email",
+        recipient: canonicalOrder.customerEmail || "Not provided",
+        providerHint: hasSmtpConfig() ? "SMTP" : hasResendConfig() ? "Resend" : "Email",
+        claimedBy: workerId,
+        forceResend: true,
+        recoverUncertain: auth.role === "admin",
+      });
+
+      const billSubject = `${brandName} — Official PDF Tax Invoice ${billNo} (#${canonicalOrder.id})`;
+      const fallbackText = buildPlainTextBill(canonicalOrder, currencySymbol, brandName);
+      const billMailtoUrl = canonicalOrder.customerEmail
+        ? `mailto:${encodeURIComponent(canonicalOrder.customerEmail)}?subject=${encodeURIComponent(
+            billSubject
+          )}&body=${encodeURIComponent(fallbackText)}`
+        : undefined;
+
+      if (claim.action === "uncertain_state" || claim.action === "in_flight_active") {
+        if (claim.row) {
+          return res.json(
+            mapDeliveryRowToChannelResult(
+              "bill_email",
+              claim.row,
+              canonicalOrder.customerEmail || "Not provided",
+              billMailtoUrl
+            )
+          );
+        }
+      }
+
+      const clientBuffer = decodeSafeClientPdf(body.clientPdfBase64);
       const generatedPdf = await generateAndStorePdfBill({
-        order: { ...order, billNumber: billNo },
+        order: { ...canonicalOrder, billNumber: billNo },
         currencySymbol,
         brandName,
         baseUrl,
         overrideBuffer: clientBuffer,
-        overrideFilename: clientPdfFilename,
+        overrideFilename: body.clientPdfFilename,
       });
 
       const billText = buildPlainTextBill(
-        order,
+        canonicalOrder,
         currencySymbol,
         brandName,
         generatedPdf.pdfUrl
       );
-      const billSubject = `${brandName} — Official PDF Tax Invoice ${billNo} (#${order.id})`;
-      const billMailtoUrl = order.customerEmail
-        ? `mailto:${encodeURIComponent(order.customerEmail)}?subject=${encodeURIComponent(
+      const fullMailtoUrl = canonicalOrder.customerEmail
+        ? `mailto:${encodeURIComponent(canonicalOrder.customerEmail)}?subject=${encodeURIComponent(
             billSubject
           )}&body=${encodeURIComponent(billText)}`
         : undefined;
 
-      const billResult = await sendEmailViaProvider({
-        to: order.customerEmail || "",
+      const billSend = await sendEmailViaProvider({
+        to: canonicalOrder.customerEmail || "",
         subject: billSubject,
         text: billText,
         html: buildPaymentBillEmailHtml(
-          order,
+          canonicalOrder,
           currencySymbol,
           brandName,
           generatedPdf.pdfUrl
@@ -1246,19 +2359,54 @@ export function registerNotificationRoutes(app: express.Application) {
         },
       });
 
-      const result: ChannelDispatchResult = {
+      const completion = await completeChannelDelivery({
+        orderId: canonicalOrder.id,
+        eventKey,
         channel: "bill_email",
-        delivered: billResult.delivered,
-        mode: billResult.delivered ? "api" : "fallback_link",
-        provider: billResult.provider,
-        recipient: order.customerEmail || "Not provided",
-        reason: billResult.reason,
-        messageId: billResult.messageId,
-        fallbackUrl: billMailtoUrl,
-        timestamp: now,
-      };
+        claimedBy: workerId,
+        delivered: billSend.delivered,
+        transientFailure: billSend.transientFailure,
+        uncertain: billSend.uncertain,
+        provider: billSend.provider,
+        messageId: billSend.messageId,
+        reason: billSend.reason,
+        fallbackUrl: fullMailtoUrl,
+        pdfFilename: generatedPdf.filename,
+        pdfUrl: generatedPdf.pdfUrl,
+      });
 
-      return res.json(result);
+      if (!completion.updated && completion.row) {
+        return res.json(
+          mapDeliveryRowToChannelResult(
+            "bill_email",
+            completion.row,
+            canonicalOrder.customerEmail || "Not provided",
+            fullMailtoUrl
+          )
+        );
+      }
+
+      const now = new Date().toISOString();
+      const status: DeliveryStatus = billSend.delivered
+        ? "delivered"
+        : billSend.uncertain
+        ? "uncertain"
+        : billSend.transientFailure
+        ? "failed"
+        : "fallback";
+
+      return res.json({
+        channel: "bill_email",
+        status,
+        delivered: billSend.delivered,
+        mode: billSend.delivered ? "api" : "fallback_link",
+        provider: billSend.provider,
+        recipient: canonicalOrder.customerEmail || "Not provided",
+        reason: billSend.reason,
+        messageId: billSend.messageId,
+        fallbackUrl: fullMailtoUrl,
+        timestamp: now,
+      } satisfies ChannelDispatchResult);
     } catch (err: any) {
       console.error("Send bill email error:", err);
       return res

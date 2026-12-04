@@ -437,7 +437,7 @@ Thank you for shopping with Thread Den Streetwear!
                 {currentUser && (
                   <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[9px] font-mono font-bold bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
                     <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
-                    Firestore Account
+                    PostgreSQL Account
                   </span>
                 )}
               </div>
@@ -1682,7 +1682,11 @@ Thank you for shopping with Thread Den Streetwear!
                                       : "bg-amber-500/15 text-amber-500"
                                   }`}
                                 >
-                                  {order.paymentStatus === "paid" ? "Paid Online ✓" : "Pending"}
+                                  {order.paymentStatus === "paid"
+                                    ? "Paid Online ✓"
+                                    : order.paymentChannel === "cod"
+                                    ? "COD"
+                                    : "Pending Verification"}
                                 </span>
                               </div>
                               <span className="text-[10px] text-zinc-400 block mt-0.5">{order.createdAt}</span>
@@ -1821,7 +1825,11 @@ Thank you for shopping with Thread Den Streetwear!
                   }`}
                 >
                   <CheckCircle2 className="w-3 h-3" />
-                  {selectedOrderReceipt.paymentStatus === "paid" ? "PAID" : "COD PENDING"}
+                  {selectedOrderReceipt.paymentStatus === "paid"
+                    ? "PAID"
+                    : selectedOrderReceipt.paymentChannel === "cod"
+                    ? "COD PENDING"
+                    : "PENDING VERIFICATION"}
                 </span>
               </div>
               <div>
@@ -1899,7 +1907,11 @@ Thank you for shopping with Thread Den Streetwear!
               </div>
               <div className="flex justify-between font-bold text-sm text-emerald-400 pt-2 border-t border-zinc-800">
                 <span>
-                  {selectedOrderReceipt.paymentStatus === "paid" ? "Grand Total Paid" : "Total Payable (COD)"}
+                  {selectedOrderReceipt.paymentStatus === "paid"
+                    ? "Grand Total Paid"
+                    : selectedOrderReceipt.paymentChannel === "cod"
+                    ? "Total Payable (COD)"
+                    : "Total Due (Pending Verification)"}
                 </span>
                 <span>{currencySymbol}{selectedOrderReceipt.totalAmount.toLocaleString()}</span>
               </div>

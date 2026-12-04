@@ -154,6 +154,7 @@ export interface StylistFitVerdict {
 
 export interface NotificationChannelStatus {
   channel: "whatsapp" | "sms" | "email" | "bill_email";
+  status?: "in_flight" | "delivered" | "failed" | "fallback" | "uncertain";
   delivered: boolean;
   mode: "api" | "fallback_link";
   provider: string;

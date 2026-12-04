@@ -411,20 +411,32 @@ export default function OrderHistory({ orders, currencySymbol, theme }: OrderHis
                                             ? "bg-emerald-50 text-emerald-700 border border-emerald-100"
                                             : "bg-amber-50 text-amber-700 border border-amber-100"
                                         }`}>
-                                          {order.paymentStatus === "paid" ? "Paid Online ✓" : "Offline Payment Pending"}
+                                          {order.paymentStatus === "paid"
+                                            ? "Paid Online ✓"
+                                            : order.paymentChannel === "cod"
+                                            ? "COD — Pay on Delivery"
+                                            : "Pending Merchant Verification"}
                                         </span>
                                       </div>
 
-                                      {order.paymentStatus === "paid" && (
+                                      {(order.paymentStatus === "paid" || order.transactionId || order.razorpayPaymentId || order.paymentMethod) && (
                                         <>
-                                          <div className="flex justify-between items-center pb-2 border-b border-zinc-100">
-                                            <span className="text-zinc-400 font-medium">Payment Channel</span>
-                                            <span className="font-semibold text-zinc-800 text-[10px]">{order.paymentMethod}</span>
-                                          </div>
-                                          <div className="flex justify-between items-center pb-2 border-b border-zinc-100">
-                                            <span className="text-zinc-400 font-medium">Transaction ID</span>
-                                            <span className="font-mono text-zinc-600 select-all font-semibold text-[10px]">{order.transactionId}</span>
-                                          </div>
+                                          {order.paymentMethod && (
+                                            <div className="flex justify-between items-center pb-2 border-b border-zinc-100">
+                                              <span className="text-zinc-400 font-medium">Payment Channel</span>
+                                              <span className="font-semibold text-zinc-800 text-[10px]">{order.paymentMethod}</span>
+                                            </div>
+                                          )}
+                                          {(order.razorpayPaymentId || order.transactionId) && (
+                                            <div className="flex justify-between items-center pb-2 border-b border-zinc-100">
+                                              <span className="text-zinc-400 font-medium">
+                                                {order.razorpayPaymentId ? "Razorpay Pay ID" : "UTR / Transaction Ref"}
+                                              </span>
+                                              <span className="font-mono text-zinc-600 select-all font-semibold text-[10px]">
+                                                {order.razorpayPaymentId || order.transactionId}
+                                              </span>
+                                            </div>
+                                          )}
                                         </>
                                       )}
 

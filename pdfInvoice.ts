@@ -3,6 +3,7 @@ import express from "express";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { getSessionSecret, SessionSecretMissingError } from "./pgDb";
 
 export interface PdfOrderItem {
   productId: string;
@@ -48,8 +49,9 @@ interface StoredBillRecord {
 }
 
 const BILLS_DIR = "/tmp/thread_den_bills";
-const BILL_TOKEN_SECRET =
-  process.env.RAZORPAY_KEY_SECRET?.trim() || "thread_den_pdf_bill_secret_v1";
+function getBillTokenSecret(): string {
+  return getSessionSecret();
+}
 const MAX_MEMORY_BILLS = 25;
 const MEMORY_BILL_TTL_MS = 15 * 60 * 1000;
 const DISK_BILL_TTL_MS = 24 * 60 * 60 * 1000;
@@ -146,7 +148,7 @@ function formatPdfAmount(amount: number, currencySymbol = "₹"): string {
 
 export function createBillAccessToken(billNumber: string): string {
   return crypto
-    .createHmac("sha256", BILL_TOKEN_SECRET)
+    .createHmac("sha256", getBillTokenSecret())
     .update(billNumber)
     .digest("hex")
     .slice(0, 20);
@@ -194,7 +196,9 @@ export async function generateInvoicePdfBuffer(
       doc.on("end", () => resolve(Buffer.concat(chunks)));
       doc.on("error", (err: Error) => reject(err));
 
-      const isCod = order.paymentChannel === "cod" || order.paymentStatus === "unpaid";
+      const isCod = order.paymentChannel === "cod";
+      const isPendingVerification = !isCod && order.paymentStatus !== "paid";
+      const isUnpaid = isCod || isPendingVerification;
       const billNo = order.billNumber || `BILL-${order.id}`;
       const deliveryFee = order.deliveryMethod === "delivery" ? 100 : 0;
       const subtotal = Math.max(0, Number(order.totalAmount || 0) - deliveryFee);
@@ -216,12 +220,14 @@ export async function generateInvoicePdfBuffer(
         .fontSize(9.5)
         .text("OFFICIAL TAX INVOICE & PAYMENT RECEIPT", left + 20, 77, { width: 300 });
       doc
-        .fillColor("#34d399")
+        .fillColor(isUnpaid ? "#fbbf24" : "#34d399")
         .font("Helvetica-Bold")
         .fontSize(9)
         .text(
           isCod
             ? "CASH ON DELIVERY — PAY AT DOORSTEP"
+            : isPendingVerification
+            ? "PAYMENT PENDING VERIFICATION — UNPAID"
             : "RAZORPAY GATEWAY CONFIRMED • PAID",
           left + 20,
           94,
@@ -324,7 +330,8 @@ export async function generateInvoicePdfBuffer(
         .font("Helvetica-Bold")
         .fontSize(10)
         .text(
-          order.paymentMethod || (isCod ? "Cash on Delivery (COD)" : "Razorpay Gateway"),
+          order.paymentMethod ||
+            (isCod ? "Cash on Delivery (COD)" : isPendingVerification ? "UPI Pending Verification" : "Razorpay Gateway"),
           rx,
           y + 27,
           { width: colW - 28 }
@@ -334,7 +341,13 @@ export async function generateInvoicePdfBuffer(
         .font("Helvetica")
         .fontSize(8.5)
         .text(
-          `Payment Status: ${isCod ? "PAY ON DELIVERY (COD)" : "CONFIRMED & PAID"}`,
+          `Payment Status: ${
+            isCod
+              ? "PAY ON DELIVERY (COD)"
+              : isPendingVerification
+              ? "PENDING VERIFICATION (UNPAID)"
+              : "CONFIRMED & PAID"
+          }`,
           rx,
           y + 45,
           { width: colW - 28 }
@@ -478,15 +491,15 @@ export async function generateInvoicePdfBuffer(
         .stroke();
 
       row(
-        isCod ? "TOTAL COD DUE" : "TOTAL PAID",
+        isCod ? "TOTAL COD DUE" : isPendingVerification ? "TOTAL DUE (UNVERIFIED)" : "TOTAL PAID",
         formatPdfAmount(order.totalAmount, currencySymbol),
         81,
         true,
-        !isCod
+        !isUnpaid
       );
 
-      // Signature / Gateway Verification Strip on Left of Totals
-      if (order.razorpaySignature || order.razorpayPaymentId) {
+      // Signature / Gateway Verification Strip on Left of Totals (only for verified paid orders)
+      if (!isUnpaid && (order.razorpaySignature || order.razorpayPaymentId)) {
         doc
           .roundedRect(left, y, pageWidth - summaryW - 16, 108, 8)
           .fillAndStroke("#ecfdf5", "#a7f3d0");
@@ -716,8 +729,15 @@ export function registerBillPdfRoutes(app: express.Application) {
     const cleanBill = rawBill.replace(/[^a-zA-Z0-9._-]/g, "");
     const token = typeof req.query.token === "string" ? req.query.token : "";
 
-    if (!cleanBill || !isValidBillToken(cleanBill, token)) {
-      return res.status(403).json({ error: "Invalid or missing bill access token." });
+    try {
+      if (!cleanBill || !isValidBillToken(cleanBill, token)) {
+        return res.status(403).json({ error: "Invalid or missing bill access token." });
+      }
+    } catch (err: any) {
+      if (err instanceof SessionSecretMissingError) {
+        return res.status(500).json({ error: err.message, code: "session_secret_missing" });
+      }
+      return res.status(500).json({ error: "Unable to validate bill access token." });
     }
 
     const record = getStoredPdfBill(cleanBill);

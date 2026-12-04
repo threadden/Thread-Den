@@ -30,6 +30,7 @@ import {
   RefreshCw,
   ExternalLink,
   AlertCircle,
+  Clock,
 } from "lucide-react";
 import {
   CartItem,
@@ -42,6 +43,7 @@ import {
   generateOrderPDF,
   GeneratedOrderPdfResult,
 } from "../utils/generateOrderPDF";
+import { getAuthHeaders } from "../dbClient";
 
 declare global {
   interface Window {
@@ -82,7 +84,7 @@ interface CartSidebarProps {
       razorpayMeUrl?: string;
       userId?: string;
     }
-  ) => void;
+  ) => Promise<void> | void;
   onUpdateOrderDispatch?: (orderId: string, dispatchStatus: OrderDispatchStatus) => void;
   onRecordCustomerDetails?: (details: RecordedCustomerDetails) => void;
   theme: "dark" | "light";
@@ -358,6 +360,34 @@ export default function CartSidebar({
     setCheckoutError(null);
     setPaymentError(null);
 
+    if (cart.length === 0) {
+      setCheckoutError("Your cart is empty.");
+      return;
+    }
+
+    const qtyByProduct = new Map<string, { name: string; requested: number; available: number; isAvailable: boolean }>();
+    for (const item of cart) {
+      const existing = qtyByProduct.get(item.product.id);
+      qtyByProduct.set(item.product.id, {
+        name: item.product.name,
+        requested: (existing?.requested || 0) + item.quantity,
+        available: item.product.stockCount,
+        isAvailable: item.product.isAvailable,
+      });
+    }
+    for (const info of qtyByProduct.values()) {
+      if (!info.isAvailable || info.available <= 0) {
+        setCheckoutError(`"${info.name}" is currently out of stock. Please remove it to proceed.`);
+        return;
+      }
+      if (info.requested > info.available) {
+        setCheckoutError(
+          `Only ${info.available} unit(s) of "${info.name}" are available. Please reduce your quantity.`
+        );
+        return;
+      }
+    }
+
     if (!currentUser) {
       if (onOpenAuthModal) {
         onOpenAuthModal("signin");
@@ -401,7 +431,8 @@ export default function CartSidebar({
   // Generate PDF via jsPDF & send confirmation to user email / registered WhatsApp mobile / SMS
   const dispatchOrderNotifications = async (
     completedOrder: Order,
-    preGeneratedPdf?: GeneratedOrderPdfResult
+    preGeneratedPdf?: GeneratedOrderPdfResult,
+    forceResend = false
   ) => {
     setIsDispatching(true);
     try {
@@ -416,13 +447,16 @@ export default function CartSidebar({
 
       const resp = await fetch("/api/notifications/order-dispatch", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        credentials: "include",
+        headers: {
+          ...getAuthHeaders("customer"),
+          "Content-Type": "application/json",
+        },
         body: JSON.stringify({
-          order: completedOrder,
-          currencySymbol,
-          brandName,
+          orderId: completedOrder.id,
           clientPdfBase64: pdfArtifact.base64,
           clientPdfFilename: pdfArtifact.filename,
+          forceResend,
         }),
       });
       if (resp.ok) {
@@ -464,11 +498,13 @@ export default function CartSidebar({
 
       const resp = await fetch("/api/notifications/send-bill", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        credentials: "include",
+        headers: {
+          ...getAuthHeaders("customer"),
+          "Content-Type": "application/json",
+        },
         body: JSON.stringify({
-          order: createdOrder,
-          currencySymbol,
-          brandName,
+          orderId: createdOrder.id,
           clientPdfBase64: pdfArtifact.base64,
           clientPdfFilename: pdfArtifact.filename,
         }),
@@ -594,7 +630,7 @@ export default function CartSidebar({
     completedOrder.pdfFilename = completedOrder.pdfFilename || generatedPdf.filename;
     setGeneratedOrderPdf(generatedPdf);
 
-    onSubmitOrder(completedOrder);
+    const submitPromise = Promise.resolve(onSubmitOrder(completedOrder));
     setCreatedOrder(completedOrder);
     setPendingGatewayOrder(null);
     setIsPaying(false);
@@ -607,7 +643,10 @@ export default function CartSidebar({
         onUpdateOrderDispatch(completedOrder.id, params.preDispatchedStatus);
       }
     } else {
-      dispatchOrderNotifications(completedOrder, generatedPdf);
+      setIsDispatching(true);
+      void submitPromise.finally(() => {
+        void dispatchOrderNotifications(completedOrder, generatedPdf);
+      });
     }
   };
 
@@ -627,6 +666,7 @@ export default function CartSidebar({
       }));
       const createResp = await fetch("/api/payments/razorpay/create-order", {
         method: "POST",
+        credentials: "include",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           amount: totalAmount,
@@ -699,7 +739,8 @@ export default function CartSidebar({
     const pollStatus = async () => {
       try {
         const resp = await fetch(
-          `/api/payments/razorpay/gateway-status/${encodeURIComponent(pendingGatewayOrder.orderId)}`
+          `/api/payments/razorpay/gateway-status/${encodeURIComponent(pendingGatewayOrder.orderId)}`,
+          { credentials: "include" }
         );
         if (!resp.ok || cancelled) return;
         const data = await resp.json();
@@ -776,7 +817,8 @@ export default function CartSidebar({
     setPaymentError(null);
     try {
       const resp = await fetch(
-        `/api/payments/razorpay/gateway-status/${encodeURIComponent(pendingGatewayOrder.orderId)}`
+        `/api/payments/razorpay/gateway-status/${encodeURIComponent(pendingGatewayOrder.orderId)}`,
+        { credentials: "include" }
       );
       const data = await resp.json();
       if (resp.ok && data?.gatewayConfirmed && data?.razorpayPaymentId) {
@@ -814,6 +856,7 @@ export default function CartSidebar({
   // STEP 2 SUBMIT: Handle COD OR Razorpay Gateway Confirmation + Automatic PDF & WhatsApp/Email Dispatch
   const handleExecutePayment = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isPaying) return;
     setPaymentError(null);
 
     const year = new Date().getFullYear();
@@ -949,6 +992,7 @@ export default function CartSidebar({
               );
               const verifyResp = await fetch("/api/payments/razorpay/verify", {
                 method: "POST",
+                credentials: "include",
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify({
                   mode: "live_sdk",
@@ -1009,6 +1053,7 @@ export default function CartSidebar({
 
       const verifyResp = await fetch("/api/payments/razorpay/verify", {
         method: "POST",
+        credentials: "include",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           mode: isUpiIntentMode ? "upi_intent" : "razorpay_me",
@@ -1018,6 +1063,25 @@ export default function CartSidebar({
         }),
       });
       const verifyData = await verifyResp.json();
+      if (verifyResp.ok && verifyData?.pendingVerification) {
+        setPayProgress(100);
+        setPayStatusText("Reference submitted! Pending merchant payment verification...");
+        finalizeCompletedOrder({
+          orderIdOverride: verifyData.localOrderId || session.localOrderId,
+          paymentChannel,
+          paymentMethodLabel: isUpiIntentMode
+            ? "UPI Direct (Pending Verification)"
+            : `Razorpay UPI (${session.razorpayHandle} • Pending Verification)`,
+          paymentStatus: "unpaid",
+          orderStatus: "pending",
+          transactionId: verifyData.submittedReference || razorpayRefInput.trim(),
+          billNumber: verifyData.billNumber || generatedBillNo,
+          razorpayOrderId: verifyData.razorpay_order_id || session.orderId,
+          razorpayMeUrl: verifyData.razorpayMeUrl || session.razorpayMeUrl,
+        });
+        return;
+      }
+
       if (!verifyResp.ok || !verifyData.verified || !verifyData.gatewayConfirmed) {
         throw new Error(
           verifyData?.error ||
@@ -1062,7 +1126,8 @@ export default function CartSidebar({
   // Printable Sample Bill generator (no window.alert fallback)
   const handlePrintReceipt = () => {
     if (!createdOrder) return;
-    const isCod = createdOrder.paymentChannel === "cod" || createdOrder.paymentStatus === "unpaid";
+    const isCod = createdOrder.paymentChannel === "cod";
+    const isPendingVerification = !isCod && createdOrder.paymentStatus !== "paid";
     const billNo = createdOrder.billNumber || `BILL-${createdOrder.id}`;
 
     const styleLinks = Array.from(document.querySelectorAll('link[rel="stylesheet"]'))
@@ -1082,7 +1147,7 @@ export default function CartSidebar({
             <div class="td-receipt-header">
               <div class="td-receipt-title">${brandName}</div>
               <div class="td-receipt-subtitle">Sample Bill &amp; Official Tax Invoice</div>
-              <div class="td-receipt-badge ${isCod ? "td-receipt-badge--cod" : "td-receipt-badge--paid"}">${isCod ? "Cash on Delivery — Pay at Delivery" : "Paid via Razorpay — Verified"}</div>
+              <div class="td-receipt-badge ${isCod || isPendingVerification ? "td-receipt-badge--cod" : "td-receipt-badge--paid"}">${isCod ? "Cash on Delivery — Pay at Delivery" : isPendingVerification ? "Payment Pending Verification — Unpaid" : "Paid via Razorpay — Verified"}</div>
             </div>
             <div class="td-receipt-meta-grid">
               <div><span class="td-receipt-meta-label">Sample Bill No</span><br/><span class="td-receipt-meta-val">${billNo}</span></div>
@@ -1122,7 +1187,7 @@ export default function CartSidebar({
               <div class="td-receipt-total-row"><span>Subtotal</span><span>${currencySymbol}${(createdOrder.totalAmount - (createdOrder.deliveryMethod === "delivery" ? 100 : 0)).toLocaleString()}</span></div>
               <div class="td-receipt-total-row"><span>Delivery Charges</span><span>${createdOrder.deliveryMethod === "delivery" ? `${currencySymbol}100` : "Free"}</span></div>
               <div class="td-receipt-total-row"><span>GST (5% Included)</span><span>${currencySymbol}${Math.round(createdOrder.totalAmount * 0.0476).toLocaleString()}</span></div>
-              <div class="td-receipt-total-row td-receipt-grand-total"><span>${isCod ? "TOTAL PAYABLE (COD)" : "TOTAL AMOUNT PAID"}</span><span>${currencySymbol}${createdOrder.totalAmount.toLocaleString()}</span></div>
+              <div class="td-receipt-total-row td-receipt-grand-total"><span>${isCod ? "TOTAL PAYABLE (COD)" : isPendingVerification ? "TOTAL DUE (PENDING VERIFICATION)" : "TOTAL AMOUNT PAID"}</span><span>${currencySymbol}${createdOrder.totalAmount.toLocaleString()}</span></div>
             </div>
             <div class="td-receipt-footer">Thank you for shopping at ${brandName}! Sample bill sent to ${createdOrder.customerEmail || createdOrder.customerPhone}.</div>
           </div>
@@ -1198,7 +1263,8 @@ export default function CartSidebar({
   };
 
   const getOwnerMessageText = (order: Order) => {
-    const isCod = order.paymentChannel === "cod" || order.paymentStatus === "unpaid";
+    const isCod = order.paymentChannel === "cod";
+    const isPendingVerification = !isCod && order.paymentStatus !== "paid";
     let text = `*NEW ORDER ALERT (${brandName})*\n`;
     text += `Order ID: ${order.id} | Bill: ${order.billNumber || `BILL-${order.id}`}\n`;
     text += `Customer: ${order.customerName} (${order.customerPhone})\n`;
@@ -1210,8 +1276,9 @@ export default function CartSidebar({
       text += `${idx + 1}. ${item.productName} (${item.size} / ${item.color}) x${item.quantity} = ${currencySymbol}${item.price * item.quantity}\n`;
     });
     text += `\nTotal: ${currencySymbol}${order.totalAmount}\n`;
-    text += `Payment: ${order.paymentMethod} (${isCod ? "COD" : "PAID"})\n`;
+    text += `Payment: ${order.paymentMethod} (${isCod ? "COD" : isPendingVerification ? "PENDING VERIFICATION" : "PAID"})\n`;
     if (order.razorpayPaymentId) text += `Razorpay ID: ${order.razorpayPaymentId}\n`;
+    else if (isPendingVerification && order.transactionId) text += `Submitted Ref/UTR: ${order.transactionId}\n`;
     return text;
   };
 
@@ -1229,13 +1296,15 @@ export default function CartSidebar({
     if (dispatchStatus?.whatsapp?.fallbackUrl) {
       return dispatchStatus.whatsapp.fallbackUrl;
     }
-    const isCod = order.paymentChannel === "cod" || order.paymentStatus === "unpaid";
+    const isCod = order.paymentChannel === "cod";
+    const isPendingVerification = !isCod && order.paymentStatus !== "paid";
     const pdfLink = order.pdfUrl || dispatchStatus?.pdfUrl;
     let text = `*${brandName} — OFFICIAL TAX INVOICE*\n`;
     text += `Bill No: ${order.billNumber || `BILL-${order.id}`}\n`;
     text += `Order ID: ${order.id}\n`;
-    text += `Payment: ${order.paymentMethod} (${isCod ? "COD" : "CONFIRMED VIA RAZORPAY"})\n`;
+    text += `Payment: ${order.paymentMethod} (${isCod ? "COD" : isPendingVerification ? "PENDING VERIFICATION" : "CONFIRMED VIA RAZORPAY"})\n`;
     if (order.razorpayPaymentId) text += `Razorpay Pay ID: ${order.razorpayPaymentId}\n`;
+    else if (isPendingVerification && order.transactionId) text += `Submitted Ref/UTR: ${order.transactionId}\n`;
     text += `Customer: ${order.customerName} (${order.customerPhone})\n\n`;
     order.items.forEach((item, idx) => {
       text += `${idx + 1}. ${item.productName} (${item.size}/${item.color}) x${item.quantity} = ${currencySymbol}${item.price * item.quantity}\n`;
@@ -1250,19 +1319,21 @@ export default function CartSidebar({
   };
 
   const handleCopyReceiptText = (order: Order) => {
-    const isCod = order.paymentChannel === "cod" || order.paymentStatus === "unpaid";
+    const isCod = order.paymentChannel === "cod";
+    const isPendingVerification = !isCod && order.paymentStatus !== "paid";
     const pdfLink = order.pdfUrl || dispatchStatus?.pdfUrl;
     let text = `${brandName} OFFICIAL INVOICE [${order.billNumber || order.id}]\n`;
     text += `Order ID: ${order.id}\n`;
-    text += `Payment: ${order.paymentMethod} (${isCod ? "COD" : "PAID"})\n`;
+    text += `Payment: ${order.paymentMethod} (${isCod ? "COD" : isPendingVerification ? "PENDING VERIFICATION" : "PAID"})\n`;
     if (order.razorpayPaymentId) text += `Razorpay Payment ID: ${order.razorpayPaymentId}\n`;
+    else if (isPendingVerification && order.transactionId) text += `Submitted Ref/UTR: ${order.transactionId}\n`;
     if (order.razorpayMeUrl) text += `Razorpay Gateway: ${order.razorpayMeUrl}\n`;
     text += `Customer: ${order.customerName} (${order.customerPhone})\n`;
     text += `Logistics: ${order.deliveryMethod === "delivery" ? `Delivery to ${order.customerAddress}` : "Local Studio Pickup"}\n\n`;
     order.items.forEach((item) => {
       text += `- ${item.productName} (Size: ${item.size}, Color: ${item.color}) x ${item.quantity} = ${currencySymbol}${item.price * item.quantity}\n`;
     });
-    text += `\n${isCod ? "Total COD Payable" : "Total Paid"}: ${currencySymbol}${order.totalAmount}`;
+    text += `\n${isCod ? "Total COD Payable" : isPendingVerification ? "Total Due (Pending Verification)" : "Total Paid"}: ${currencySymbol}${order.totalAmount}`;
     if (pdfLink) text += `\nPDF Invoice: ${pdfLink}`;
 
     navigator.clipboard.writeText(text);
@@ -1285,8 +1356,9 @@ export default function CartSidebar({
     onClose();
   };
 
-  const isCodOrder =
-    createdOrder?.paymentChannel === "cod" || createdOrder?.paymentStatus === "unpaid";
+  const isCodOrder = createdOrder?.paymentChannel === "cod";
+  const isPendingVerificationOrder =
+    Boolean(createdOrder) && !isCodOrder && createdOrder?.paymentStatus !== "paid";
 
   return (
     <div
@@ -1355,7 +1427,7 @@ export default function CartSidebar({
               <div className="text-center space-y-2">
                 <div
                   className={`w-14 h-14 rounded-full flex items-center justify-center mx-auto mb-2 ${
-                    isCodOrder
+                    isCodOrder || isPendingVerificationOrder
                       ? isDark
                         ? "bg-amber-950/60 border border-amber-700/40 text-amber-400"
                         : "bg-amber-50 border border-amber-200 text-amber-600"
@@ -1364,11 +1436,15 @@ export default function CartSidebar({
                       : "bg-emerald-50 border border-emerald-100 text-emerald-600"
                   }`}
                 >
-                  <CheckCircle2 className="w-8 h-8" />
+                  {isPendingVerificationOrder ? (
+                    <Clock className="w-8 h-8" />
+                  ) : (
+                    <CheckCircle2 className="w-8 h-8" />
+                  )}
                 </div>
                 <span
                   className={`text-[10px] uppercase font-mono tracking-widest font-bold px-3 py-1 rounded-full ${
-                    isCodOrder
+                    isCodOrder || isPendingVerificationOrder
                       ? isDark
                         ? "text-amber-300 bg-amber-950/60 border border-amber-800/40"
                         : "text-amber-800 bg-amber-50 border border-amber-200"
@@ -1379,6 +1455,8 @@ export default function CartSidebar({
                 >
                   {isCodOrder
                     ? "COD Confirmed • Pay on Delivery"
+                    : isPendingVerificationOrder
+                    ? "Reference Submitted • Pending Merchant Verification"
                     : "Confirmed by Razorpay Gateway"}
                 </span>
                 <h3
@@ -1513,11 +1591,17 @@ export default function CartSidebar({
                             className={`px-2 py-0.5 rounded-full text-[9px] font-mono font-bold uppercase shrink-0 ${
                               row.status.delivered
                                 ? "bg-emerald-500/20 text-emerald-400 border border-emerald-500/30"
+                                : row.status.status === "uncertain"
+                                ? "bg-orange-500/15 text-orange-400 border border-orange-500/30"
                                 : "bg-amber-500/15 text-amber-400 border border-amber-500/30"
                             }`}
                           >
                             {row.status.delivered
                               ? `Sent (${row.status.provider})`
+                              : row.status.status === "uncertain"
+                              ? "Verify Needed"
+                              : row.status.status === "in_flight"
+                              ? "Sending..."
                               : "Tap to Send"}
                           </span>
                         </div>
@@ -1557,7 +1641,7 @@ export default function CartSidebar({
 
                       <button
                         type="button"
-                        onClick={() => dispatchOrderNotifications(createdOrder)}
+                        onClick={() => dispatchOrderNotifications(createdOrder, undefined, true)}
                         disabled={isDispatching}
                         className={`py-2 px-3 rounded-xl text-[11px] font-display font-bold border flex items-center justify-center gap-1.5 transition-all cursor-pointer ${
                           isDark
@@ -1585,12 +1669,12 @@ export default function CartSidebar({
                 <div className="absolute right-4 top-2 pointer-events-none select-none opacity-20 transform rotate-12">
                   <div
                     className={`border-4 font-bold px-3 py-1.5 rounded text-sm tracking-widest uppercase ${
-                      isCodOrder
+                      isCodOrder || isPendingVerificationOrder
                         ? "border-amber-500 text-amber-500"
                         : "border-emerald-500 text-emerald-500"
                     }`}
                   >
-                    {isCodOrder ? "COD BILL" : "RAZORPAY PAID"}
+                    {isCodOrder ? "COD BILL" : isPendingVerificationOrder ? "PENDING VERIFY" : "RAZORPAY PAID"}
                   </div>
                 </div>
 
@@ -1756,10 +1840,16 @@ export default function CartSidebar({
                       isDark ? "border-zinc-800 text-white" : "border-zinc-200 text-zinc-950"
                     }`}
                   >
-                    <span>{isCodOrder ? "PAYABLE ON DELIVERY" : "TOTAL PAID"}</span>
+                    <span>
+                      {isCodOrder
+                        ? "PAYABLE ON DELIVERY"
+                        : isPendingVerificationOrder
+                        ? "DUE (PENDING VERIFICATION)"
+                        : "TOTAL PAID"}
+                    </span>
                     <span
                       className={`font-mono ${
-                        isCodOrder ? "text-amber-400" : "text-emerald-500"
+                        isCodOrder || isPendingVerificationOrder ? "text-amber-400" : "text-emerald-500"
                       }`}
                     >
                       {currencySymbol}
@@ -2585,7 +2675,22 @@ export default function CartSidebar({
                           <button
                             type="button"
                             onClick={() => onUpdateQuantity(item.id, 1)}
-                            className="px-2 py-0.5 font-bold text-xs text-zinc-400 hover:text-white cursor-pointer"
+                            disabled={
+                              !item.product.isAvailable ||
+                              cart
+                                .filter((ci) => ci.product.id === item.product.id)
+                                .reduce((sum, ci) => sum + ci.quantity, 0) >=
+                                item.product.stockCount
+                            }
+                            title={
+                              cart
+                                .filter((ci) => ci.product.id === item.product.id)
+                                .reduce((sum, ci) => sum + ci.quantity, 0) >=
+                              item.product.stockCount
+                                ? `Max stock (${item.product.stockCount}) reached`
+                                : "Increase quantity"
+                            }
+                            className="px-2 py-0.5 font-bold text-xs text-zinc-400 hover:text-white cursor-pointer disabled:opacity-30 disabled:cursor-not-allowed"
                           >
                             +
                           </button>

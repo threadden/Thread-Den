@@ -72,6 +72,8 @@ import {
   clearAdminToken,
   hasAdminToken,
   hasCustomerToken,
+  restoreAuthSession,
+  updateUserWishlist,
 } from "./dbClient";
 
 export default function App() {
@@ -170,6 +172,11 @@ export default function App() {
 
   const handleCustomerLogin = (user: UserProfile) => {
     setCurrentUser(user);
+    if (Array.isArray(user.wishlistProductIds) && user.wishlistProductIds.length > 0) {
+      setWishlistProductIds(Array.from(new Set(user.wishlistProductIds)));
+    } else if (wishlistProductIds.length > 0) {
+      updateUserWishlist(user.id, wishlistProductIds).catch(() => {});
+    }
     setIsAuthModalOpen(false);
     const wasCheckoutFlow = Boolean(authModalCheckoutContext);
     setAuthModalCheckoutContext(null);
@@ -189,7 +196,7 @@ export default function App() {
 
   const [isAccountOpen, setIsAccountOpen] = useState<boolean>(false);
 
-  // Synchronize catalog, orders, and reviews with PostgreSQL backend on mount
+  // Synchronize catalog, sessions, orders, and reviews with PostgreSQL backend on mount
   useEffect(() => {
     // Clean up any legacy unverified client-side user cache
     try {
@@ -208,19 +215,37 @@ export default function App() {
       })
       .catch(console.error);
 
-    // 2. Poll/sync articles database (connected to Merchant Hub)
+    // 2. Restore authenticated customer & admin sessions from HTTP-only cookies
+    restoreAuthSession()
+      .then((session) => {
+        if (session.customer) {
+          setCurrentUser(session.customer);
+          if (
+            Array.isArray(session.customer.wishlistProductIds) &&
+            session.customer.wishlistProductIds.length > 0
+          ) {
+            setWishlistProductIds(Array.from(new Set(session.customer.wishlistProductIds)));
+          }
+        }
+        if (session.isAdmin) {
+          setIsAdminAuthenticated(true);
+        }
+      })
+      .catch(console.error);
+
+    // 3. Poll/sync articles database (connected to Merchant Hub)
     const unsubProducts = subscribeProducts((dbProducts) => {
       if (dbProducts && dbProducts.length > 0) {
         setProducts(dbProducts);
       }
     });
 
-    // 3. Authenticated orders sync (customer sees own orders; admin sees all)
+    // 4. Authenticated orders sync (customer sees own orders; admin sees all)
     const unsubOrders = subscribeOrders((dbOrders) => {
       setOrders(dbOrders);
     });
 
-    // 4. Admin-only registered customer profiles & public customer reviews
+    // 5. Admin-only registered customer profiles & public customer reviews
     const unsubUsers = subscribeUsers((dbUsers) => {
       setRegisteredUsers(dbUsers);
     });
@@ -353,7 +378,14 @@ export default function App() {
   const handleToggleWishlist = (product: Product) => {
     setWishlistProductIds((prev) => {
       const exists = prev.includes(product.id);
-      return exists ? prev.filter((id) => id !== product.id) : [...prev, product.id];
+      const next = exists ? prev.filter((id) => id !== product.id) : [...prev, product.id];
+      if (currentUser) {
+        setCurrentUser((u) => (u ? { ...u, wishlistProductIds: next } : u));
+        updateUserWishlist(currentUser.id, next).catch((err) =>
+          console.warn("Failed to sync wishlist to PostgreSQL:", err)
+        );
+      }
+      return next;
     });
   };
 
@@ -550,11 +582,46 @@ export default function App() {
     }
   }, [catalogMinPrice, catalogMaxPrice]);
 
-  // Cart & UI Modal States
-  const [cart, setCart] = useState<CartItem[]>([]);
+  // Cart & UI Modal States (Cart persisted in localStorage across page reloads)
+  const [cart, setCart] = useState<CartItem[]>(() =>
+    safeReadJson<CartItem[]>("tshirt_reseller_cart", [])
+  );
   const [selectedProduct, setSelectedProduct] = useState<Product | null>(null);
   const [isCartOpen, setIsCartOpen] = useState<boolean>(false);
   const [isFilterModalOpen, setIsFilterModalOpen] = useState<boolean>(false);
+
+  // Persist cart cleanly across refreshes & keep item stock/price synced with live PostgreSQL catalog
+  useEffect(() => {
+    safeWriteJson("tshirt_reseller_cart", cart);
+  }, [cart]);
+
+  useEffect(() => {
+    if (!products || products.length === 0) return;
+    const byId = new Map<string, Product>(products.map((p) => [p.id, p]));
+    setCart((prevCart) => {
+      if (prevCart.length === 0) return prevCart;
+      let changed = false;
+      const nextCart = prevCart.map((item) => {
+        const liveProduct = byId.get(item.product.id);
+        if (!liveProduct) return item;
+        const clampedQty =
+          liveProduct.isAvailable && liveProduct.stockCount > 0
+            ? Math.min(item.quantity, liveProduct.stockCount)
+            : item.quantity;
+        if (
+          liveProduct.price !== item.product.price ||
+          liveProduct.stockCount !== item.product.stockCount ||
+          liveProduct.isAvailable !== item.product.isAvailable ||
+          clampedQty !== item.quantity
+        ) {
+          changed = true;
+          return { ...item, product: liveProduct, quantity: clampedQty };
+        }
+        return item;
+      });
+      return changed ? nextCart : prevCart;
+    });
+  }, [products]);
 
   // Sync state modifications to LocalStorage safely
   useEffect(() => {
@@ -749,25 +816,61 @@ export default function App() {
     color: { name: string; hex: string },
     quantity: number
   ) => {
-    const compositeId = `${product.id}_${size}_${color.name}`;
-    
+    const liveProduct = products.find((p) => p.id === product.id) || product;
+    if (!liveProduct.isAvailable || liveProduct.stockCount <= 0) {
+      setNotifications((prev) => [
+        {
+          id: `notif_${Date.now()}`,
+          title: "⚠️ Article Out of Stock",
+          body: `"${liveProduct.name}" is currently unavailable.`,
+          timestamp: new Date().toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit" }),
+        },
+        ...prev,
+      ]);
+      return;
+    }
+
+    const compositeId = `${liveProduct.id}_${size}_${color.name}`;
+
     setCart((prevCart) => {
+      const totalInCartForProduct = prevCart
+        .filter((item) => item.product.id === liveProduct.id)
+        .reduce((sum, item) => sum + item.quantity, 0);
+      const remainingStock = Math.max(0, liveProduct.stockCount - totalInCartForProduct);
+      const allowedAddQty = Math.min(quantity, remainingStock);
+
+      if (allowedAddQty <= 0) {
+        setNotifications((prev) => [
+          {
+            id: `notif_${Date.now()}`,
+            title: "⚠️ Stock Limit Reached",
+            body: `Only ${liveProduct.stockCount} unit(s) of "${liveProduct.name}" are available.`,
+            timestamp: new Date().toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit" }),
+          },
+          ...prev,
+        ]);
+        return prevCart;
+      }
+
       const existingIndex = prevCart.findIndex((item) => item.id === compositeId);
-      
       if (existingIndex > -1) {
         const updated = [...prevCart];
-        updated[existingIndex].quantity += quantity;
-        return updated;
-      } else {
-        const newItem: CartItem = {
-          id: compositeId,
-          product,
-          selectedSize: size,
-          selectedColor: color,
-          quantity,
+        updated[existingIndex] = {
+          ...updated[existingIndex],
+          product: liveProduct,
+          quantity: updated[existingIndex].quantity + allowedAddQty,
         };
-        return [...prevCart, newItem];
+        return updated;
       }
+
+      const newItem: CartItem = {
+        id: compositeId,
+        product: liveProduct,
+        selectedSize: size,
+        selectedColor: color,
+        quantity: allowedAddQty,
+      };
+      return [...prevCart, newItem];
     });
   };
 
@@ -776,8 +879,15 @@ export default function App() {
       return prevCart
         .map((item) => {
           if (item.id === id) {
-            const nextQty = item.quantity + delta;
-            return { ...item, quantity: nextQty };
+            const liveProduct = products.find((p) => p.id === item.product.id) || item.product;
+            const otherVariantsQty = prevCart
+              .filter((other) => other.product.id === item.product.id && other.id !== item.id)
+              .reduce((sum, other) => sum + other.quantity, 0);
+            const maxForItem = liveProduct.isAvailable
+              ? Math.max(0, liveProduct.stockCount - otherVariantsQty)
+              : 0;
+            const nextQty = delta > 0 ? Math.min(item.quantity + delta, maxForItem) : item.quantity + delta;
+            return { ...item, product: liveProduct, quantity: nextQty };
           }
           return item;
         })
@@ -796,7 +906,7 @@ export default function App() {
       createdAt?: string;
       status?: Order["status"];
     }
-  ) => {
+  ): Promise<void> => {
     const orderId = orderData.id || `ORD-${Math.floor(100000 + Math.random() * 900000)}`;
     const newOrder: Order = {
       ...orderData,
@@ -815,14 +925,29 @@ export default function App() {
 
     setOrders((prev) => [newOrder, ...prev]);
     // Persist order in PostgreSQL (also deducts product stock atomically in SQL transaction)
-    saveOrderDoc(newOrder).catch((e) => console.error("Error persisting order to PostgreSQL:", e));
+    const persistPromise = saveOrderDoc(newOrder)
+      .then(() => undefined)
+      .catch((e: any) => {
+        console.error("Error persisting order to PostgreSQL:", e);
+        setNotifications((prev) => [
+          {
+            id: `notif_${Date.now()}`,
+            title: "⚠️ Order Sync Warning",
+            body: e?.message || `Could not save order #${orderId} to the database.`,
+            timestamp: new Date().toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit" }),
+          },
+          ...prev,
+        ]);
+      });
 
     // Optimistically update local product stock count
     setProducts((prevProducts) => {
       return prevProducts.map((p) => {
-        const orderedItem = orderData.items.find((item) => item.productId === p.id);
-        if (orderedItem) {
-          const nextStock = Math.max(0, p.stockCount - orderedItem.quantity);
+        const orderedQtyForProduct = orderData.items
+          .filter((item) => item.productId === p.id)
+          .reduce((sum, item) => sum + item.quantity, 0);
+        if (orderedQtyForProduct > 0) {
+          const nextStock = Math.max(0, p.stockCount - orderedQtyForProduct);
           return {
             ...p,
             stockCount: nextStock,
@@ -836,7 +961,8 @@ export default function App() {
     // Clear cart upon successful reservation
     setCart([]);
 
-    const isCod = orderData.paymentChannel === "cod" || orderData.paymentStatus === "unpaid";
+    const isCod = orderData.paymentChannel === "cod";
+    const isPendingVerification = !isCod && orderData.paymentStatus !== "paid";
 
     // Push Notification alert for Order & Multi-channel Confirmation Dispatch
     setNotifications((prev) => [
@@ -844,15 +970,18 @@ export default function App() {
         id: `notif-${Date.now()}`,
         title: isCod
           ? "COD Order Confirmed & Sample Bill Sent"
+          : isPendingVerification
+          ? "Order Recorded — Payment Pending Verification"
           : "Razorpay Payment Complete & Sample Bill Sent",
         body: `Order #${orderId} (${currencySymbol}${orderData.totalAmount}) for ${orderData.customerName}. Sample bill ${orderData.billNumber || ""} sent to ${orderData.customerEmail || orderData.customerPhone}.`,
         timestamp: new Date().toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit" }),
       },
       ...prev,
     ]);
+    return persistPromise;
   };
 
-  // Record customer details into user profile in Firestore when clicking Buy Now
+  // Record customer details into user profile in PostgreSQL when clicking Buy Now
   const handleRecordCustomerDetails = (details: {
     name: string;
     phone: string;

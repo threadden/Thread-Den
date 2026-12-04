@@ -32,7 +32,7 @@ import {
   getProductColorImage,
   getProductBackImage,
 } from "../data";
-import { normalizePhone } from "../dbClient";
+import { getAuthHeaders, normalizePhone, verifyOrderPaymentAdmin } from "../dbClient";
 import OrderHistory from "./OrderHistory";
 import { generateOrderPDF } from "../utils/generateOrderPDF";
 
@@ -106,9 +106,11 @@ export default function MerchantPortal({
     sms: { configured: boolean; provider: string };
   } | null>(null);
   const [dispatchingOrderId, setDispatchingOrderId] = useState<string | null>(null);
+  const [verifyingOrderId, setVerifyingOrderId] = useState<string | null>(null);
+  const [orderActionError, setOrderActionError] = useState<string | null>(null);
 
   React.useEffect(() => {
-    fetch("/api/integrations/status")
+    fetch("/api/integrations/status", { credentials: "include" })
       .then((r) => (r.ok ? r.json() : null))
       .then((data) => {
         if (data) setIntegrationStatus(data);
@@ -116,19 +118,41 @@ export default function MerchantPortal({
       .catch(() => {});
   }, [activeTab]);
 
-  const handleMerchantDispatchOrder = async (order: Order) => {
+  const handleVerifyOrderPayment = async (order: Order) => {
+    setVerifyingOrderId(order.id);
+    setOrderActionError(null);
+    try {
+      const updatedOrder = await verifyOrderPaymentAdmin(order.id, order.transactionId);
+      onUpdateOrders(orders.map((item) => (item.id === order.id ? updatedOrder : item)));
+    } catch (err: any) {
+      setOrderActionError(err?.message || `Failed to verify payment for order ${order.id}.`);
+    } finally {
+      setVerifyingOrderId(null);
+    }
+  };
+
+  const handleMerchantDispatchOrder = async (
+    order: Order,
+    recoverUncertain = false
+  ) => {
     setDispatchingOrderId(order.id);
+    setOrderActionError(null);
     try {
       const pdfArtifact = generateOrderPDF(order, { currencySymbol, brandName });
       const resp = await fetch("/api/notifications/order-dispatch", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        credentials: "include",
+        headers: {
+          ...getAuthHeaders("admin"),
+          "Content-Type": "application/json",
+        },
         body: JSON.stringify({
-          order,
-          currencySymbol,
-          brandName,
+          orderId: order.id,
           clientPdfBase64: pdfArtifact.base64,
           clientPdfFilename: pdfArtifact.filename,
+          forceResend: true,
+          adminResend: true,
+          recoverUncertain,
         }),
       });
       if (resp.ok) {
@@ -138,9 +162,17 @@ export default function MerchantPortal({
         } else {
           onUpdateOrders(orders.map((item) => (item.id === order.id ? { ...item, dispatchStatus: result } : item)));
         }
+      } else {
+        const errData = await resp.json().catch(() => ({}));
+        setOrderActionError(
+          errData?.error || `Failed to dispatch notifications for order ${order.id}.`
+        );
       }
-    } catch (err) {
+    } catch (err: any) {
       console.error("Failed to trigger order confirmations from Merchant Hub:", err);
+      setOrderActionError(
+        err?.message || `Failed to dispatch notifications for order ${order.id}.`
+      );
     } finally {
       setDispatchingOrderId(null);
     }
@@ -863,7 +895,7 @@ Please confirm that you have this size and color ready for handover. Thank you!`
             </span>
             <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[10px] font-mono font-bold uppercase tracking-wider bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
               <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
-              Firestore Articles Database Live ({products.length} articles)
+              PostgreSQL Articles Database Live ({products.length} articles)
             </span>
             <span className="font-mono text-xs text-zinc-500 hidden sm:inline">|</span>
             <span className="text-xs font-mono font-bold text-emerald-400 hidden sm:inline">
@@ -1631,6 +1663,12 @@ Please confirm that you have this size and color ready for handover. Thank you!`
             </div>
           </div>
 
+          {orderActionError && (
+            <div className="p-3 rounded-xl bg-rose-500/10 border border-rose-500/30 text-rose-400 text-xs font-mono">
+              {orderActionError}
+            </div>
+          )}
+
           {/* Orders List with Direct 1-Click WhatsApp Sourcing from Brand */}
           <div className="space-y-4">
             {filteredCustomerOrders.length === 0 ? (
@@ -1665,6 +1703,17 @@ Please confirm that you have this size and color ready for handover. Thank you!`
                         }`}>
                           {o.status === "pending" ? "New Order (Needs Brand Sourcing)" : o.status}
                         </span>
+                        <span className={`px-2.5 py-0.5 rounded-full text-[10px] font-mono font-bold uppercase ${
+                          o.paymentStatus === "paid"
+                            ? "bg-emerald-500/15 text-emerald-400 border border-emerald-500/30"
+                            : "bg-amber-500/15 text-amber-300 border border-amber-500/30"
+                        }`}>
+                          {o.paymentStatus === "paid"
+                            ? "Payment: Paid ✓"
+                            : o.paymentChannel === "cod"
+                            ? "COD (Unpaid)"
+                            : "Pending Verification"}
+                        </span>
                         <span className="px-2 py-0.5 rounded-full text-[10px] font-mono font-bold uppercase bg-zinc-800 text-zinc-300">
                           {o.deliveryMethod === "delivery" ? "🚚 Home Delivery" : "🏬 Studio Pickup"}
                         </span>
@@ -1678,6 +1727,17 @@ Please confirm that you have this size and color ready for handover. Thank you!`
                           <>
                             <span>•</span>
                             <span>Email: <strong className="text-emerald-300">{o.customerEmail}</strong></span>
+                          </>
+                        )}
+                        {(o.razorpayPaymentId || o.transactionId) && (
+                          <>
+                            <span>•</span>
+                            <span>
+                              Ref:{" "}
+                              <strong className="text-amber-300">
+                                {o.razorpayPaymentId || o.transactionId}
+                              </strong>
+                            </span>
                           </>
                         )}
                         {o.customerAddress && (
@@ -1696,6 +1756,25 @@ Please confirm that you have this size and color ready for handover. Thank you!`
                           {currencySymbol}{o.totalAmount.toLocaleString()}
                         </span>
                       </div>
+
+                      {o.paymentStatus !== "paid" && o.status !== "cancelled" && (
+                        <button
+                          type="button"
+                          onClick={() => handleVerifyOrderPayment(o)}
+                          disabled={verifyingOrderId === o.id}
+                          className="px-3 py-1.5 bg-emerald-500 hover:bg-emerald-400 text-zinc-950 rounded-xl text-xs font-display font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-50 transition-all"
+                          id={`verify-payment-btn-${o.id}`}
+                        >
+                          <CheckCircle className="w-3.5 h-3.5" />
+                          <span>
+                            {verifyingOrderId === o.id
+                              ? "Verifying..."
+                              : o.paymentChannel === "cod"
+                              ? "Mark COD Paid"
+                              : "Verify UPI / Payment"}
+                          </span>
+                        </button>
+                      )}
 
                       <select
                         value={o.status}
@@ -1729,6 +1808,10 @@ Please confirm that you have this size and color ready for handover. Thank you!`
                           className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${
                             item.ch?.delivered
                               ? "bg-emerald-500/15 text-emerald-400 border-emerald-500/30"
+                              : item.ch?.status === "uncertain"
+                              ? "bg-orange-500/15 text-orange-400 border-orange-500/30"
+                              : item.ch?.status === "failed"
+                              ? "bg-rose-500/15 text-rose-400 border-rose-500/30"
                               : item.ch
                               ? "bg-amber-500/15 text-amber-400 border-amber-500/30"
                               : "bg-zinc-900 text-zinc-500 border-zinc-800"
@@ -1736,24 +1819,46 @@ Please confirm that you have this size and color ready for handover. Thank you!`
                           title={item.ch?.reason || item.ch?.provider || "Not dispatched yet"}
                         >
                           {item.label}:{" "}
-                          {item.ch?.delivered ? "Sent" : item.ch ? "Fallback" : "Pending"}
+                          {item.ch?.delivered
+                            ? "Sent"
+                            : item.ch?.status === "uncertain"
+                            ? "Uncertain"
+                            : item.ch?.status === "failed"
+                            ? "Failed"
+                            : item.ch?.status === "in_flight"
+                            ? "In-Flight"
+                            : item.ch
+                            ? "Fallback"
+                            : "Pending"}
                         </span>
                       ))}
                     </div>
 
-                    <button
-                      type="button"
-                      onClick={() => handleMerchantDispatchOrder(o)}
-                      disabled={dispatchingOrderId === o.id}
-                      className="px-3.5 py-2 rounded-xl bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-amber-400 font-display font-bold text-xs flex items-center justify-center gap-1.5 transition-all cursor-pointer disabled:opacity-50 shrink-0"
-                    >
-                      <RefreshCw className={`w-3.5 h-3.5 ${dispatchingOrderId === o.id ? "animate-spin" : ""}`} />
-                      <span>
-                        {dispatchingOrderId === o.id
-                          ? "Dispatching..."
-                          : "Send / Resend Confirmations & Bill"}
-                      </span>
-                    </button>
+                    {(() => {
+                      const hasUncertainChannel = [
+                        o.dispatchStatus?.whatsapp,
+                        o.dispatchStatus?.sms,
+                        o.dispatchStatus?.email,
+                        o.dispatchStatus?.billEmail,
+                      ].some((ch) => ch?.status === "uncertain");
+                      return (
+                        <button
+                          type="button"
+                          onClick={() => handleMerchantDispatchOrder(o, hasUncertainChannel)}
+                          disabled={dispatchingOrderId === o.id}
+                          className="px-3.5 py-2 rounded-xl bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-amber-400 font-display font-bold text-xs flex items-center justify-center gap-1.5 transition-all cursor-pointer disabled:opacity-50 shrink-0"
+                        >
+                          <RefreshCw className={`w-3.5 h-3.5 ${dispatchingOrderId === o.id ? "animate-spin" : ""}`} />
+                          <span>
+                            {dispatchingOrderId === o.id
+                              ? "Dispatching..."
+                              : hasUncertainChannel
+                              ? "Recover Uncertain & Resend"
+                              : "Send / Resend Confirmations & Bill"}
+                          </span>
+                        </button>
+                      );
+                    })()}
                   </div>
 
                   {/* Items in this order with direct Brand Sourcing Trigger */}
@@ -2490,7 +2595,7 @@ Please confirm that you have this size and color ready for handover. Thank you!`
               id="publish-review-btn"
             >
               <Save className="w-4 h-4" />
-              <span>{isSavingReview ? "Saving to Firestore..." : editingReviewId ? "Update Review" : "Publish Review to Storefront"}</span>
+              <span>{isSavingReview ? "Saving to PostgreSQL..." : editingReviewId ? "Update Review" : "Publish Review to Storefront"}</span>
             </button>
           </form>
 

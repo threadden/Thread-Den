@@ -1,18 +1,69 @@
 import express, { Request, Response, NextFunction } from "express";
 import crypto from "node:crypto";
 import {
+  ADMIN_COOKIE,
+  CUSTOMER_COOKIE,
   DatabaseNotConfiguredError,
   ensurePgSchema,
   hashPassword,
   isPostgresConfigured,
+  isSessionSecretConfigured,
+  parseCookies,
+  passesCsrfCheck,
+  resolveAuthFromRequest,
+  SessionSecretMissingError,
   signAuthToken,
   verifyAuthToken,
   verifyPassword,
   type AuthTokenPayload,
 } from "./pgDb";
+import {
+  deductStockForOrderItems,
+  enqueueOutboxDispatchTx,
+  InsufficientStockError,
+  processOutboxJobForOrder,
+  sweepDueOutboxJobs,
+} from "./fulfillmentOutbox";
+import {
+  recoverUncertainDeliveriesForOrder,
+  type DeliveryChannel,
+} from "./notificationRoutes";
+import { getPublicBaseUrl } from "./pdfInvoice";
 
 interface AuthedRequest extends Request {
   auth?: AuthTokenPayload;
+}
+
+const SESSION_MAX_AGE_SECONDS = 60 * 60 * 24 * 7; // 7 days
+
+function isHttpsRequest(req: Request): boolean {
+  const fwdProto = String(req.headers["x-forwarded-proto"] || "").toLowerCase();
+  return req.secure || fwdProto.includes("https");
+}
+
+function setSessionCookie(req: Request, res: Response, name: string, token: string): void {
+  const isHttps = isHttpsRequest(req);
+  const attrs = [
+    `${name}=${encodeURIComponent(token)}`,
+    "Path=/",
+    `Max-Age=${SESSION_MAX_AGE_SECONDS}`,
+    "HttpOnly",
+    ...(isHttps ? ["Secure", "SameSite=None", "Partitioned"] : ["SameSite=Lax"]),
+  ];
+  res.append("Set-Cookie", attrs.join("; "));
+}
+
+function clearSessionCookie(req: Request, res: Response, name: string): void {
+  const isHttps = isHttpsRequest(req);
+  const attrs = [
+    `${name}=`,
+    "Path=/",
+    "Max-Age=0",
+    "Expires=Thu, 01 Jan 1970 00:00:00 GMT",
+    "HttpOnly",
+    ...(isHttps ? ["Secure", "SameSite=None", "Partitioned"] : ["SameSite=Lax"]),
+  ];
+  res.append("Set-Cookie", attrs.join("; "));
 }
 
 function normalizePhone(phone: string): string {
@@ -33,9 +84,9 @@ function mapUserRow(row: any) {
     id: String(row.id),
     name: String(row.name),
     email: String(row.email),
-    normalizedEmail: String(row.normalized_email),
+    normalizedEmail: String(row.normalized_email || normalizeEmail(row.email)),
     phone: String(row.phone),
-    normalizedPhone: String(row.normalized_phone),
+    normalizedPhone: String(row.normalized_phone || normalizePhoneKey(row.phone)),
     avatarUrl: row.avatar_url || undefined,
     createdAt: String(row.created_at),
     savedAddresses: Array.isArray(row.saved_addresses) ? row.saved_addresses : [],
@@ -141,6 +192,18 @@ function handleDbError(res: Response, err: unknown, fallbackMessage: string) {
       error: err.message,
     });
   }
+  if (err instanceof SessionSecretMissingError) {
+    return res.status(500).json({
+      configured: isPostgresConfigured(),
+      code: "session_secret_missing",
+      error: err.message,
+    });
+  }
+  if (err instanceof InsufficientStockError) {
+    return res.status(err.statusCode).json({
+      error: err.message,
+    });
+  }
   console.error(fallbackMessage, err);
   return res.status(500).json({
     configured: isPostgresConfigured(),
@@ -148,27 +211,22 @@ function handleDbError(res: Response, err: unknown, fallbackMessage: string) {
   });
 }
 
-function extractBearerToken(req: Request): string | null {
-  const header = req.headers.authorization;
-  if (!header || !header.startsWith("Bearer ")) return null;
-  return header.slice("Bearer ".length).trim() || null;
-}
-
-function requireAuth(req: AuthedRequest, res: Response, next: NextFunction) {
-  const token = extractBearerToken(req);
-  if (!token) {
-    return res.status(401).json({ error: "Authentication required." });
-  }
-  const payload = verifyAuthToken(token);
-  if (!payload) {
-    return res.status(401).json({ error: "Invalid or expired session token." });
-  }
-  req.auth = payload;
-  next();
+function requireAuth(preferRole: "any" | "customer" | "admin" = "any") {
+  return (req: AuthedRequest, res: Response, next: NextFunction) => {
+    const { payload, viaCookie } = resolveAuthFromRequest(req, preferRole);
+    if (!payload) {
+      return res.status(401).json({ error: "Authentication required." });
+    }
+    if (viaCookie && !passesCsrfCheck(req)) {
+      return res.status(403).json({ error: "Invalid request origin." });
+    }
+    req.auth = payload;
+    next();
+  };
 }
 
 function requireAdmin(req: AuthedRequest, res: Response, next: NextFunction) {
-  requireAuth(req, res, () => {
+  requireAuth("admin")(req, res, () => {
     if (req.auth?.role !== "admin") {
       return res.status(403).json({ error: "Administrator access required." });
     }
@@ -188,26 +246,84 @@ export function registerDbRoutes(app: express.Express) {
   // 1. HEALTH & STATUS
   // --------------------------------------------------------------------------
   app.get("/api/db/health", async (_req, res) => {
+    const sessionConfigured = isSessionSecretConfigured();
     if (!isPostgresConfigured()) {
       return res.status(503).json({
         ok: false,
         configured: false,
+        sessionConfigured,
         engine: "postgresql",
         error:
-          "PostgreSQL database is not configured yet. Add PGHOST, PGPORT, PGDATABASE, PGUSER, PGPASSWORD (or POSTGRES_URL) in Settings → Secrets.",
+          "PostgreSQL database is not configured yet. Add DATABASE_URL or PGHOST, PGPORT, PGDATABASE, PGUSER, PGPASSWORD in Settings → Secrets.",
       });
     }
     try {
       const pool = await ensurePgSchema();
       await pool.query("SELECT 1");
-      return res.json({ ok: true, configured: true, engine: "postgresql" });
+      return res.json({
+        ok: true,
+        configured: true,
+        sessionConfigured,
+        engine: "postgresql",
+      });
     } catch (err) {
       return handleDbError(res, err, "Unable to connect to PostgreSQL database.");
     }
   });
 
   // --------------------------------------------------------------------------
-  // 2. CUSTOMER AUTHENTICATION (Phone/Email + Password, scrypt, Bearer JWT)
+  // 2. SESSION RESTORE & LOGOUT (HTTP-Only Cookies + Bearer Support)
+  // --------------------------------------------------------------------------
+  app.get("/api/db/auth/session", async (req, res) => {
+    const configured = isPostgresConfigured();
+    const cookies = parseCookies(req.headers.cookie);
+
+    const adminAuth = resolveAuthFromRequest(req, "admin");
+    const isAdmin = Boolean(adminAuth.payload?.role === "admin");
+    const adminUsername = isAdmin ? adminAuth.payload?.sub || "admin" : null;
+
+    let customer: any = null;
+    const customerToken =
+      cookies[CUSTOMER_COOKIE] ||
+      (req.headers.authorization?.startsWith("Bearer ")
+        ? req.headers.authorization.slice("Bearer ".length).trim()
+        : "");
+    const customerPayload = customerToken ? verifyAuthToken(customerToken) : null;
+
+    if (customerPayload?.role === "customer" && configured) {
+      try {
+        const pool = await ensurePgSchema();
+        const result = await pool.query("SELECT * FROM users WHERE id = $1 LIMIT 1", [
+          customerPayload.sub,
+        ]);
+        if (result.rows.length > 0) {
+          customer = mapUserRow(result.rows[0]);
+        }
+      } catch {
+        // Return null customer cleanly if DB temporarily unavailable
+      }
+    }
+
+    return res.json({
+      configured,
+      customer,
+      isAdmin,
+      adminUsername,
+    });
+  });
+
+  app.post("/api/db/auth/logout", (req, res) => {
+    clearSessionCookie(req, res, CUSTOMER_COOKIE);
+    return res.json({ ok: true });
+  });
+
+  app.post("/api/db/admin/logout", (req, res) => {
+    clearSessionCookie(req, res, ADMIN_COOKIE);
+    return res.json({ ok: true });
+  });
+
+  // --------------------------------------------------------------------------
+  // 3. CUSTOMER AUTHENTICATION (Phone/Email + Password, bcrypt, HTTP-only cookie)
   // --------------------------------------------------------------------------
   app.post("/api/db/auth/signup", async (req, res) => {
     try {
@@ -260,7 +376,7 @@ export function registerDbRoutes(app: express.Express) {
 
       const id = `usr_${Date.now().toString(36)}_${crypto.randomBytes(3).toString("hex")}`;
       const createdAt = new Date().toISOString().split("T")[0];
-      const passwordHash = hashPassword(password);
+      const passwordHash = await hashPassword(password);
 
       const inserted = await pool.query(
         `INSERT INTO users (
@@ -273,6 +389,7 @@ export function registerDbRoutes(app: express.Express) {
 
       const user = mapUserRow(inserted.rows[0]);
       const token = signAuthToken(user.id, "customer");
+      setSessionCookie(req, res, CUSTOMER_COOKIE, token);
       return res.status(201).json({ user, token });
     } catch (err) {
       return handleDbError(res, err, "Failed to create customer account.");
@@ -316,28 +433,36 @@ export function registerDbRoutes(app: express.Express) {
       }
 
       const row = result.rows[0];
-      if (!verifyPassword(password, String(row.password_hash || ""))) {
+      const passwordOk = await verifyPassword(password, String(row.password_hash || ""));
+      if (!passwordOk) {
         return res
           .status(401)
           .json({ error: "Incorrect password. Please check your password and try again." });
       }
 
+      // Seamlessly upgrade legacy scrypt hashes to bcrypt on login
+      if (String(row.password_hash || "").startsWith("scrypt$")) {
+        const nextHash = await hashPassword(password);
+        await pool.query(
+          "UPDATE users SET password_hash = $1, updated_at = NOW() WHERE id = $2",
+          [nextHash, row.id]
+        );
+      }
+
       const user = mapUserRow(row);
       const token = signAuthToken(user.id, "customer");
+      setSessionCookie(req, res, CUSTOMER_COOKIE, token);
       return res.json({ user, token });
     } catch (err) {
       return handleDbError(res, err, "Unable to sign in right now.");
     }
   });
 
-  app.get("/api/db/auth/me", requireAuth, async (req: AuthedRequest, res) => {
-    if (req.auth?.role !== "customer") {
-      return res.status(403).json({ error: "Customer session required." });
-    }
+  app.get("/api/db/auth/me", requireAuth("customer"), async (req: AuthedRequest, res) => {
     try {
       const pool = await ensurePgSchema();
       const result = await pool.query("SELECT * FROM users WHERE id = $1 LIMIT 1", [
-        req.auth.sub,
+        req.auth!.sub,
       ]);
       if (result.rows.length === 0) {
         return res.status(404).json({ error: "Customer account not found." });
@@ -348,7 +473,7 @@ export function registerDbRoutes(app: express.Express) {
     }
   });
 
-  app.put("/api/db/users/:id", requireAuth, async (req: AuthedRequest, res) => {
+  app.put("/api/db/users/:id", requireAuth("any"), async (req: AuthedRequest, res) => {
     const targetId = String(req.params.id || "");
     if (req.auth?.role !== "admin" && req.auth?.sub !== targetId) {
       return res.status(403).json({ error: "You can only update your own profile." });
@@ -385,7 +510,7 @@ export function registerDbRoutes(app: express.Express) {
           ? req.body.bankDetails
           : prev.bank_details;
       const wishlistProductIds = Array.isArray(req.body?.wishlistProductIds)
-        ? req.body.wishlistProductIds
+        ? req.body.wishlistProductIds.filter((id: unknown) => typeof id === "string")
         : prev.wishlist_product_ids;
 
       const updated = await pool.query(
@@ -422,6 +547,46 @@ export function registerDbRoutes(app: express.Express) {
     }
   });
 
+  app.patch(
+    "/api/db/users/:id/wishlist",
+    requireAuth("any"),
+    async (req: AuthedRequest, res) => {
+      const targetId = String(req.params.id || "");
+      if (req.auth?.role !== "admin" && req.auth?.sub !== targetId) {
+        return res.status(403).json({ error: "You can only update your own wishlist." });
+      }
+      const wishlistIds = Array.isArray(req.body?.wishlistProductIds)
+        ? Array.from(
+            new Set(
+              req.body.wishlistProductIds
+                .filter((x: unknown): x is string => typeof x === "string")
+                .map((x: string) => x.trim())
+                .filter(Boolean)
+            )
+          ).slice(0, 200)
+        : null;
+
+      if (!wishlistIds) {
+        return res.status(400).json({ error: "wishlistProductIds array is required." });
+      }
+
+      try {
+        const pool = await ensurePgSchema();
+        const updated = await pool.query(
+          `UPDATE users SET wishlist_product_ids = $1::jsonb, updated_at = NOW()
+           WHERE id = $2 RETURNING wishlist_product_ids`,
+          [JSON.stringify(wishlistIds), targetId]
+        );
+        if (updated.rows.length === 0) {
+          return res.status(404).json({ error: "Customer account not found." });
+        }
+        return res.json({ wishlistProductIds: updated.rows[0].wishlist_product_ids || [] });
+      } catch (err) {
+        return handleDbError(res, err, "Failed to update saved wishlist items.");
+      }
+    }
+  );
+
   app.get("/api/db/users", requireAdmin, async (_req, res) => {
     try {
       const pool = await ensurePgSchema();
@@ -445,7 +610,7 @@ export function registerDbRoutes(app: express.Express) {
   });
 
   // --------------------------------------------------------------------------
-  // 3. MERCHANT ADMIN AUTH (Env ADMIN_PASSWORD override OR one-time Postgres claim)
+  // 4. MERCHANT ADMIN AUTH (Env ADMIN_PASSWORD override OR one-time Postgres claim)
   // --------------------------------------------------------------------------
   app.get("/api/db/admin/status", async (_req, res) => {
     const envPassConfigured = Boolean(process.env.ADMIN_PASSWORD?.trim());
@@ -495,7 +660,7 @@ export function registerDbRoutes(app: express.Express) {
           .json({ error: "Merchant admin account has already been claimed. Please sign in." });
       }
 
-      const passwordHash = hashPassword(password);
+      const passwordHash = await hashPassword(password);
       const inserted = await pool.query(
         `INSERT INTO admins (id, username, password_hash)
          VALUES ('admin', $1, $2)
@@ -510,6 +675,7 @@ export function registerDbRoutes(app: express.Express) {
       }
 
       const token = signAuthToken(username, "admin");
+      setSessionCookie(req, res, ADMIN_COOKIE, token);
       return res.status(201).json({ ok: true, token });
     } catch (err) {
       return handleDbError(res, err, "Failed to claim admin account.");
@@ -527,10 +693,15 @@ export function registerDbRoutes(app: express.Express) {
 
     const envPassword = process.env.ADMIN_PASSWORD?.trim();
     if (envPassword) {
-      const envUsername = (process.env.ADMIN_USERNAME?.trim() || "admin");
+      const envUsername = process.env.ADMIN_USERNAME?.trim() || "admin";
       if (timingSafeEquals(username, envUsername) && timingSafeEquals(password, envPassword)) {
-        const token = signAuthToken(envUsername, "admin");
-        return res.json({ ok: true, token });
+        try {
+          const token = signAuthToken(envUsername, "admin");
+          setSessionCookie(req, res, ADMIN_COOKIE, token);
+          return res.json({ ok: true, token });
+        } catch (err) {
+          return handleDbError(res, err, "Unable to create admin session.");
+        }
       }
       return res.status(401).json({ error: "Invalid admin username or password." });
     }
@@ -553,11 +724,21 @@ export function registerDbRoutes(app: express.Express) {
       }
 
       const admin = result.rows[0];
-      if (!verifyPassword(password, String(admin.password_hash || ""))) {
+      const passwordOk = await verifyPassword(password, String(admin.password_hash || ""));
+      if (!passwordOk) {
         return res.status(401).json({ error: "Invalid admin username or password." });
       }
 
+      if (String(admin.password_hash || "").startsWith("scrypt$")) {
+        const nextHash = await hashPassword(password);
+        await pool.query("UPDATE admins SET password_hash = $1 WHERE id = $2", [
+          nextHash,
+          admin.id,
+        ]);
+      }
+
       const token = signAuthToken(String(admin.username), "admin");
+      setSessionCookie(req, res, ADMIN_COOKIE, token);
       return res.json({ ok: true, token });
     } catch (err) {
       return handleDbError(res, err, "Unable to verify admin credentials.");
@@ -565,7 +746,7 @@ export function registerDbRoutes(app: express.Express) {
   });
 
   // --------------------------------------------------------------------------
-  // 4. PRODUCTS CATALOG
+  // 5. PRODUCTS CATALOG
   // --------------------------------------------------------------------------
   app.get("/api/db/products", async (_req, res) => {
     try {
@@ -715,7 +896,7 @@ export function registerDbRoutes(app: express.Express) {
           JSON.stringify(Array.isArray(p.colors) ? p.colors : []),
           p.colorImages ? JSON.stringify(p.colorImages) : null,
           JSON.stringify(Array.isArray(p.sizes) ? p.sizes : []),
-          p.isAvailable !== false,
+          p.isAvailable !== false && Number(p.stockCount ?? 0) > 0,
           Math.max(0, Number(p.stockCount ?? 0)),
           p.brandId || null,
           p.brandName || null,
@@ -770,9 +951,9 @@ export function registerDbRoutes(app: express.Express) {
   });
 
   // --------------------------------------------------------------------------
-  // 5. ORDERS (Authenticated user ownership + Admin management + Atomic stock)
+  // 6. ORDERS (Strict Transaction + Stock Validation + Idempotent Duplicate Guard)
   // --------------------------------------------------------------------------
-  app.get("/api/db/orders", requireAuth, async (req: AuthedRequest, res) => {
+  app.get("/api/db/orders", requireAuth("any"), async (req: AuthedRequest, res) => {
     try {
       const pool = await ensurePgSchema();
       const result =
@@ -788,19 +969,107 @@ export function registerDbRoutes(app: express.Express) {
     }
   });
 
-  app.post("/api/db/orders", requireAuth, async (req: AuthedRequest, res) => {
+  app.post("/api/db/orders", requireAuth("any"), async (req: AuthedRequest, res) => {
     const o = req.body || {};
-    if (!o?.id || !o?.customerName || !Array.isArray(o?.items)) {
+    if (!o?.id || !o?.customerName || !Array.isArray(o?.items) || o.items.length === 0) {
       return res.status(400).json({ error: "Invalid order payload." });
     }
     const ownerUserId =
       req.auth?.role === "customer" ? req.auth.sub : o.userId || null;
 
+    const paymentChannel =
+      o.paymentChannel === "cod" ? "cod" : o.paymentChannel === "card" ? "card" : "upi";
+    const requestedPaymentStatus = o.paymentStatus === "paid" ? "paid" : "unpaid";
+    const razorpayOrderId = o.razorpayOrderId ? String(o.razorpayOrderId).trim() : null;
+    const razorpayPaymentId = o.razorpayPaymentId ? String(o.razorpayPaymentId).trim() : null;
+    const totalAmount = Number(o.totalAmount ?? 0);
+    const totalAmountInPaise = Math.round(totalAmount * 100);
+    const baseUrl = getPublicBaseUrl(req);
+
     try {
       const pool = await ensurePgSchema();
       const client = await pool.connect();
+      let queuedCodDispatch = false;
+
       try {
         await client.query("BEGIN");
+
+        // 1. Idempotency check across id, razorpay_order_id, razorpay_payment_id
+        //    (e.g. if webhook/verify-payment already persisted the paid order transactionally)
+        const existingRes = await client.query(
+          `SELECT * FROM orders
+           WHERE id = $1
+              OR ($2::text IS NOT NULL AND razorpay_order_id = $2)
+              OR ($3::text IS NOT NULL AND razorpay_payment_id = $3)
+           LIMIT 1
+           FOR UPDATE`,
+          [String(o.id), razorpayOrderId, razorpayPaymentId]
+        );
+        if (existingRes.rows.length > 0) {
+          let row = existingRes.rows[0];
+          if (!row.user_id && ownerUserId) {
+            const patched = await client.query(
+              "UPDATE orders SET user_id = $1, updated_at = NOW() WHERE id = $2 RETURNING *",
+              [ownerUserId, row.id]
+            );
+            row = patched.rows[0] || row;
+          }
+          await client.query("COMMIT");
+          return res.status(200).json({ order: mapOrderRow(row), duplicate: true });
+        }
+
+        // 2. Enforce strict server-side payment verification rules
+        let effectivePaymentStatus: "paid" | "unpaid" = "unpaid";
+        let effectiveStatus = String(o.status || "pending");
+        let verifiedGatewayAt: string | null = null;
+
+        if (paymentChannel === "cod") {
+          effectivePaymentStatus = "unpaid";
+          effectiveStatus = effectiveStatus === "cancelled" ? "cancelled" : "confirmed";
+        } else if (requestedPaymentStatus === "paid") {
+          if (!razorpayOrderId || !razorpayPaymentId) {
+            await client.query("ROLLBACK");
+            return res.status(400).json({
+              error:
+                "Verified Razorpay order ID and payment ID are required for paid online orders.",
+            });
+          }
+          const sessRes = await client.query(
+            `SELECT gateway_confirmed, razorpay_payment_id, amount_in_paise, confirmed_at
+             FROM payment_sessions WHERE order_id = $1 LIMIT 1 FOR UPDATE`,
+            [razorpayOrderId]
+          );
+          if (
+            sessRes.rows.length === 0 ||
+            !sessRes.rows[0].gateway_confirmed ||
+            sessRes.rows[0].razorpay_payment_id !== razorpayPaymentId
+          ) {
+            await client.query("ROLLBACK");
+            return res.status(402).json({
+              error:
+                "Payment has not been verified by the Razorpay gateway yet. Order cannot be marked paid.",
+            });
+          }
+          if (Number(sessRes.rows[0].amount_in_paise) !== totalAmountInPaise) {
+            await client.query("ROLLBACK");
+            return res.status(400).json({
+              error: "Order total does not match verified payment session amount.",
+            });
+          }
+          effectivePaymentStatus = "paid";
+          verifiedGatewayAt =
+            sessRes.rows[0].confirmed_at || o.gatewayConfirmedAt || new Date().toISOString();
+        } else {
+          // Pending UPI / manual verification order — must remain unpaid + pending until merchant verifies
+          effectivePaymentStatus = "unpaid";
+          effectiveStatus = "pending";
+        }
+
+        // 3. Validate & deduct inventory stock atomically in deterministic product order
+        await deductStockForOrderItems(client, o.items);
+
+        // 4. Insert order record with stock_deducted = TRUE
+        const createdAt = String(o.createdAt || new Date().toISOString());
         const inserted = await client.query(
           `INSERT INTO orders (
             id, user_id, customer_name, customer_phone, customer_email,
@@ -808,19 +1077,15 @@ export function registerDbRoutes(app: express.Express) {
             payment_method, payment_channel, payment_status, transaction_id,
             bill_number, razorpay_order_id, razorpay_payment_id, razorpay_signature,
             razorpay_me_url, gateway_confirmed_at, pdf_url, pdf_filename,
-            tracking_number, carrier, estimated_delivery, dispatch_status
+            tracking_number, carrier, estimated_delivery, dispatch_status, stock_deducted
           ) VALUES (
             $1, $2, $3, $4, $5,
             $6, $7, $8::jsonb, $9, $10, $11,
             $12, $13, $14, $15,
             $16, $17, $18, $19,
             $20, $21, $22, $23,
-            $24, $25, $26, $27::jsonb
+            $24, $25, $26, $27::jsonb, TRUE
           )
-          ON CONFLICT (id) DO UPDATE SET
-            status = EXCLUDED.status,
-            dispatch_status = COALESCE(EXCLUDED.dispatch_status, orders.dispatch_status),
-            updated_at = NOW()
           RETURNING *`,
           [
             String(o.id),
@@ -831,19 +1096,19 @@ export function registerDbRoutes(app: express.Express) {
             o.customerAddress || null,
             o.deliveryMethod === "pickup" ? "pickup" : "delivery",
             JSON.stringify(o.items),
-            Number(o.totalAmount ?? 0),
-            String(o.status || "pending"),
-            String(o.createdAt || new Date().toISOString()),
+            totalAmount,
+            effectiveStatus,
+            createdAt,
             o.paymentMethod || null,
-            o.paymentChannel || null,
-            o.paymentStatus || null,
+            paymentChannel,
+            effectivePaymentStatus,
             o.transactionId || null,
             o.billNumber || null,
-            o.razorpayOrderId || null,
-            o.razorpayPaymentId || null,
-            o.razorpaySignature || null,
+            razorpayOrderId,
+            effectivePaymentStatus === "paid" ? razorpayPaymentId : null,
+            effectivePaymentStatus === "paid" ? o.razorpaySignature || null : null,
             o.razorpayMeUrl || null,
-            o.gatewayConfirmedAt || null,
+            verifiedGatewayAt,
             o.pdfUrl || null,
             o.pdfFilename || null,
             o.trackingNumber || null,
@@ -853,26 +1118,44 @@ export function registerDbRoutes(app: express.Express) {
           ]
         );
 
-        // Deduct product stock atomically
-        for (const item of o.items) {
-          if (!item?.productId || !item?.quantity) continue;
-          const qty = Math.max(0, Math.floor(Number(item.quantity)));
-          if (qty > 0) {
-            await client.query(
-              `UPDATE products
-               SET stock_count = GREATEST(0, stock_count - $1),
-                   is_available = (GREATEST(0, stock_count - $1) > 0),
-                   updated_at = NOW()
-               WHERE id = $2`,
-              [qty, String(item.productId)]
-            );
-          }
+        // 5. Enqueue reliable outbox dispatch for confirmed COD orders
+        if (paymentChannel === "cod") {
+          await enqueueOutboxDispatchTx(client, {
+            order: {
+              id: String(o.id),
+              customerName: String(o.customerName),
+              customerPhone: String(o.customerPhone || ""),
+              customerEmail: o.customerEmail || undefined,
+              customerAddress:
+                o.deliveryMethod === "delivery" ? o.customerAddress || undefined : undefined,
+              deliveryMethod: o.deliveryMethod === "pickup" ? "pickup" : "delivery",
+              items: o.items,
+              totalAmount,
+              status: effectiveStatus,
+              createdAt,
+              paymentChannel: "cod",
+              paymentMethod: o.paymentMethod || "Cash on Delivery (COD)",
+              paymentStatus: "unpaid",
+              transactionId: o.transactionId || undefined,
+              billNumber: o.billNumber || undefined,
+            },
+            currencySymbol: "₹",
+            brandName: "THREAD DEN",
+            baseUrl,
+            eventType: "cod_order_fulfillment",
+          });
+          queuedCodDispatch = true;
         }
 
         await client.query("COMMIT");
+
+        if (queuedCodDispatch) {
+          void processOutboxJobForOrder(String(o.id), baseUrl);
+        }
+
         return res.status(201).json({ order: mapOrderRow(inserted.rows[0]) });
       } catch (txErr) {
-        await client.query("ROLLBACK");
+        await client.query("ROLLBACK").catch(() => {});
         throw txErr;
       } finally {
         client.release();
@@ -882,7 +1165,7 @@ export function registerDbRoutes(app: express.Express) {
     }
   });
 
-  app.patch("/api/db/orders/:id", requireAuth, async (req: AuthedRequest, res) => {
+  app.patch("/api/db/orders/:id", requireAuth("any"), async (req: AuthedRequest, res) => {
     const orderId = String(req.params.id || "");
     try {
       const pool = await ensurePgSchema();
@@ -899,6 +1182,12 @@ export function registerDbRoutes(app: express.Express) {
         return res.status(403).json({ error: "You do not have permission to update this order." });
       }
 
+      if (!isAdmin && req.body?.paymentStatus !== undefined) {
+        return res
+          .status(403)
+          .json({ error: "Only verified gateway callbacks or administrators can alter payment status." });
+      }
+
       const nextDispatch =
         req.body?.dispatchStatus !== undefined
           ? JSON.stringify(req.body.dispatchStatus)
@@ -906,7 +1195,6 @@ export function registerDbRoutes(app: express.Express) {
           ? JSON.stringify(prev.dispatch_status)
           : null;
 
-      // Customers can update dispatchStatus or cancel their own pending order
       const requestedStatus =
         typeof req.body?.status === "string" ? req.body.status : prev.status;
 
@@ -914,31 +1202,66 @@ export function registerDbRoutes(app: express.Express) {
         return res.status(403).json({ error: "Only administrators can change fulfillment status." });
       }
 
-      if (requestedStatus === "cancelled" && prev.status === "pending") {
+      if (
+        !isAdmin &&
+        requestedStatus === "cancelled" &&
+        prev.payment_status === "paid"
+      ) {
+        return res.status(403).json({
+          error: "Paid orders require administrator review for cancellation and refund.",
+        });
+      }
+
+      if (
+        requestedStatus === "cancelled" &&
+        prev.status !== "cancelled" &&
+        (isAdmin || prev.status === "pending")
+      ) {
         const client = await pool.connect();
         try {
           await client.query("BEGIN");
+          const lockedRes = await client.query(
+            "SELECT * FROM orders WHERE id = $1 FOR UPDATE",
+            [orderId]
+          );
+          if (lockedRes.rows.length === 0) {
+            await client.query("COMMIT");
+            return res.status(404).json({ error: "Order not found." });
+          }
+          const lockedOrder = lockedRes.rows[0];
+          if (lockedOrder.status === "cancelled") {
+            await client.query("COMMIT");
+            return res.json({ order: mapOrderRow(lockedOrder) });
+          }
+
           const updated = await client.query(
-            `UPDATE orders SET status = 'cancelled', dispatch_status = $1::jsonb, updated_at = NOW()
-             WHERE id = $2 RETURNING *`,
+            `UPDATE orders
+             SET status = 'cancelled',
+                 stock_deducted = CASE WHEN stock_deducted = TRUE THEN FALSE ELSE stock_deducted END,
+                 dispatch_status = $1::jsonb,
+                 updated_at = NOW()
+             WHERE id = $2
+             RETURNING *`,
             [nextDispatch, orderId]
           );
-          const prevItems = Array.isArray(prev.items) ? prev.items : [];
-          for (const item of prevItems) {
-            const qty = Math.max(0, Math.floor(Number(item?.quantity || 0)));
-            if (item?.productId && qty > 0) {
-              await client.query(
-                `UPDATE products
-                 SET stock_count = stock_count + $1, is_available = TRUE, updated_at = NOW()
-                 WHERE id = $2`,
-                [qty, String(item.productId)]
-              );
+          if (lockedOrder.stock_deducted === true) {
+            const prevItems = Array.isArray(lockedOrder.items) ? lockedOrder.items : [];
+            for (const item of prevItems) {
+              const qty = Math.max(0, Math.floor(Number(item?.quantity || 0)));
+              if (item?.productId && qty > 0) {
+                await client.query(
+                  `UPDATE products
+                   SET stock_count = stock_count + $1, is_available = TRUE, updated_at = NOW()
+                   WHERE id = $2`,
+                  [qty, String(item.productId)]
+                );
+              }
             }
           }
           await client.query("COMMIT");
           return res.json({ order: mapOrderRow(updated.rows[0]) });
         } catch (txErr) {
-          await client.query("ROLLBACK");
+          await client.query("ROLLBACK").catch(() => {});
           throw txErr;
         } finally {
           client.release();
@@ -949,15 +1272,19 @@ export function registerDbRoutes(app: express.Express) {
         `UPDATE orders SET
           status = $1,
           dispatch_status = $2::jsonb,
-          tracking_number = COALESCE($3, tracking_number),
-          carrier = COALESCE($4, carrier),
-          estimated_delivery = COALESCE($5, estimated_delivery),
+          pdf_url = COALESCE($3, pdf_url),
+          pdf_filename = COALESCE($4, pdf_filename),
+          tracking_number = COALESCE($5, tracking_number),
+          carrier = COALESCE($6, carrier),
+          estimated_delivery = COALESCE($7, estimated_delivery),
           updated_at = NOW()
-        WHERE id = $6
+        WHERE id = $8
         RETURNING *`,
         [
           isAdmin ? requestedStatus : prev.status,
           nextDispatch,
+          req.body?.pdfUrl ?? req.body?.dispatchStatus?.pdfUrl ?? null,
+          req.body?.pdfFilename ?? req.body?.dispatchStatus?.pdfFilename ?? null,
           isAdmin ? req.body?.trackingNumber ?? null : null,
           isAdmin ? req.body?.carrier ?? null : null,
           isAdmin ? req.body?.estimatedDelivery ?? null : null,
@@ -970,8 +1297,278 @@ export function registerDbRoutes(app: express.Express) {
     }
   });
 
+  /**
+   * Authenticated Merchant Verification for Manual UPI UTR / Pending Online Payments
+   */
+  app.post(
+    "/api/db/admin/orders/:id/verify-payment",
+    requireAdmin,
+    async (req: AuthedRequest, res) => {
+      const orderId = String(req.params.id || "").trim();
+      const txRef = req.body?.transactionReference
+        ? String(req.body.transactionReference).trim()
+        : undefined;
+      const baseUrl = getPublicBaseUrl(req);
+      const confirmedAt = new Date().toISOString();
+
+      try {
+        const pool = await ensurePgSchema();
+        const client = await pool.connect();
+        let updatedRow: any;
+        let shouldProcessOutbox = false;
+
+        try {
+          await client.query("BEGIN");
+          const ordRes = await client.query(
+            "SELECT * FROM orders WHERE id = $1 FOR UPDATE",
+            [orderId]
+          );
+          if (ordRes.rows.length === 0) {
+            await client.query("ROLLBACK");
+            return res.status(404).json({ error: "Order not found." });
+          }
+
+          const ord = ordRes.rows[0];
+          if (ord.status === "cancelled") {
+            await client.query("ROLLBACK");
+            return res.status(409).json({
+              error: "Cannot verify payment on a cancelled order.",
+            });
+          }
+
+          if (ord.payment_status === "paid") {
+            await client.query("COMMIT");
+            return res.json({ order: mapOrderRow(ord), alreadyPaid: true });
+          }
+
+          if (ord.stock_deducted === false && Array.isArray(ord.items) && ord.items.length > 0) {
+            await deductStockForOrderItems(client, ord.items);
+          }
+
+          const effectiveTx = txRef || ord.transaction_id || `VERIFIED-${orderId}`;
+
+          const updated = await client.query(
+            `UPDATE orders
+             SET payment_status = 'paid',
+                 status = CASE WHEN status = 'pending' THEN 'confirmed' ELSE status END,
+                 transaction_id = $1,
+                 gateway_confirmed_at = $2,
+                 stock_deducted = CASE WHEN stock_deducted = FALSE THEN TRUE ELSE stock_deducted END,
+                 updated_at = NOW()
+             WHERE id = $3
+             RETURNING *`,
+            [effectiveTx, confirmedAt, orderId]
+          );
+          updatedRow = updated.rows[0];
+
+          if (ord.razorpay_order_id) {
+            await client.query(
+              `UPDATE payment_sessions
+               SET gateway_confirmed = TRUE,
+                   verification_status = 'merchant_verified',
+                   verification_source = 'admin_manual_verification',
+                   submitted_reference = COALESCE($1, submitted_reference),
+                   confirmed_at = $2,
+                   updated_at = NOW()
+               WHERE order_id = $3`,
+              [txRef || null, confirmedAt, ord.razorpay_order_id]
+            );
+          }
+
+          const mapped = mapOrderRow(updatedRow);
+          const outboxPayload = {
+            order: {
+              id: mapped.id,
+              customerName: mapped.customerName,
+              customerPhone: mapped.customerPhone,
+              customerEmail: mapped.customerEmail,
+              customerAddress: mapped.customerAddress,
+              deliveryMethod: mapped.deliveryMethod,
+              items: mapped.items,
+              totalAmount: mapped.totalAmount,
+              status: mapped.status,
+              createdAt: mapped.createdAt,
+              paymentChannel: (mapped.paymentChannel || "upi") as "upi" | "card" | "cod",
+              paymentMethod: mapped.paymentMethod,
+              paymentStatus: "paid" as const,
+              transactionId: mapped.transactionId,
+              billNumber: mapped.billNumber,
+              razorpayOrderId: mapped.razorpayOrderId,
+              razorpayPaymentId: mapped.razorpayPaymentId,
+              razorpaySignature: mapped.razorpaySignature,
+              razorpayMeUrl: mapped.razorpayMeUrl,
+              gatewayConfirmedAt: mapped.gatewayConfirmedAt,
+            },
+            currencySymbol: "₹",
+            brandName: "THREAD DEN",
+            baseUrl,
+          };
+
+          await client.query(
+            `INSERT INTO fulfillment_outbox (
+              id, order_id, event_type, status, attempts, payload_json, next_retry_at, locked_at, locked_by, last_error, updated_at
+            ) VALUES (
+              $1, $2, 'merchant_verified_paid_invoice', 'pending', 0, $3::jsonb, NOW(), NULL, NULL, NULL, NOW()
+            )
+            ON CONFLICT (order_id) DO UPDATE SET
+              event_type = 'merchant_verified_paid_invoice',
+              status = 'pending',
+              attempts = 0,
+              payload_json = EXCLUDED.payload_json,
+              next_retry_at = NOW(),
+              locked_at = NULL,
+              locked_by = NULL,
+              last_error = NULL,
+              updated_at = NOW()`,
+            [`outbox_${mapped.id}`, mapped.id, JSON.stringify(outboxPayload)]
+          );
+          shouldProcessOutbox = true;
+
+          await client.query("COMMIT");
+        } catch (txErr) {
+          await client.query("ROLLBACK").catch(() => {});
+          throw txErr;
+        } finally {
+          client.release();
+        }
+
+        const dispatchStatus = shouldProcessOutbox
+          ? await processOutboxJobForOrder(orderId, baseUrl)
+          : null;
+
+        const refreshed = await pool.query("SELECT * FROM orders WHERE id = $1 LIMIT 1", [
+          orderId,
+        ]);
+
+        return res.json({
+          order: mapOrderRow(refreshed.rows[0] || updatedRow),
+          dispatchStatus,
+        });
+      } catch (err) {
+        return handleDbError(res, err, "Failed to verify customer payment.");
+      }
+    }
+  );
+
+  /**
+   * Admin Outbox Inspection & Crash-Recovery Retry Trigger
+   */
+  app.get("/api/db/admin/outbox", requireAdmin, async (_req, res) => {
+    try {
+      const pool = await ensurePgSchema();
+      const result = await pool.query(
+        `SELECT id, order_id, event_type, status, attempts, max_attempts,
+                last_error, next_retry_at, created_ts, updated_at
+         FROM fulfillment_outbox
+         ORDER BY updated_at DESC
+         LIMIT 100`
+      );
+      return res.json({ jobs: result.rows });
+    } catch (err) {
+      return handleDbError(res, err, "Failed to load fulfillment outbox.");
+    }
+  });
+
+  app.post("/api/db/admin/outbox/retry", requireAdmin, async (_req, res) => {
+    try {
+      const summary = await sweepDueOutboxJobs(20);
+      return res.json({ ok: true, ...summary });
+    } catch (err) {
+      return handleDbError(res, err, "Failed to sweep fulfillment outbox.");
+    }
+  });
+
+  app.get("/api/db/admin/reconciliation", requireAdmin, async (_req, res) => {
+    try {
+      const pool = await ensurePgSchema();
+      const result = await pool.query(
+        `SELECT payment_id, razorpay_order_id, payment_link_id, event_type,
+                amount_in_paise, currency, customer_email, customer_phone,
+                reason, status, created_ts, updated_at
+         FROM unreconciled_payments
+         ORDER BY created_ts DESC
+         LIMIT 100`
+      );
+      return res.json({ payments: result.rows });
+    } catch (err) {
+      return handleDbError(res, err, "Failed to load unreconciled payments.");
+    }
+  });
+
+  /**
+   * Admin Crash Recovery for Uncertain / Stale In-Flight Notification Deliveries
+   * (WhatsApp, SMS, SMTP, Email) where an external provider may or may not have processed the send.
+   */
+  app.get("/api/db/admin/deliveries/uncertain", requireAdmin, async (_req, res) => {
+    try {
+      const pool = await ensurePgSchema();
+      const result = await pool.query(
+        `SELECT d.order_id, d.event_key, d.channel, d.status, d.provider,
+                d.provider_message_id, d.recipient, d.reason, d.claimed_by,
+                d.claimed_at, d.delivered_at, d.updated_at,
+                o.customer_name, o.customer_phone, o.customer_email, o.payment_status
+         FROM fulfillment_deliveries d
+         LEFT JOIN orders o ON o.id = d.order_id
+         WHERE d.status = 'uncertain'
+            OR (d.status = 'in_flight' AND d.claimed_at < NOW() - INTERVAL '2 minutes')
+         ORDER BY d.updated_at DESC
+         LIMIT 100`
+      );
+      return res.json({ deliveries: result.rows });
+    } catch (err) {
+      return handleDbError(res, err, "Failed to load uncertain notification deliveries.");
+    }
+  });
+
+  app.post(
+    "/api/db/admin/deliveries/:orderId/recover",
+    requireAdmin,
+    async (req: AuthedRequest, res) => {
+      const orderId = String(req.params.orderId || "").trim();
+      const body = (req.body || {}) as {
+        resolution?: "resend" | "mark_delivered" | "mark_failed";
+        channels?: DeliveryChannel[];
+        eventKey?: string;
+        note?: string;
+      };
+
+      const resolution = body.resolution;
+      if (
+        resolution !== "resend" &&
+        resolution !== "mark_delivered" &&
+        resolution !== "mark_failed"
+      ) {
+        return res.status(400).json({
+          error: "Valid resolution ('resend', 'mark_delivered', or 'mark_failed') is required.",
+        });
+      }
+
+      if (!orderId) {
+        return res.status(400).json({ error: "Order ID is required." });
+      }
+
+      try {
+        const result = await recoverUncertainDeliveriesForOrder({
+          orderId,
+          resolution,
+          channels: Array.isArray(body.channels) ? body.channels : undefined,
+          eventKey: body.eventKey ? String(body.eventKey).trim() : undefined,
+          note: body.note ? String(body.note).trim() : undefined,
+          baseUrl: getPublicBaseUrl(req),
+          adminUsername: req.auth?.sub || "admin",
+        });
+        return res.json({ ok: true, ...result });
+      } catch (err: any) {
+        if (String(err?.message || "").includes("not found")) {
+          return res.status(404).json({ error: err.message });
+        }
+        return handleDbError(res, err, "Failed to recover uncertain notification deliveries.");
+      }
+    }
+  );
+
   // --------------------------------------------------------------------------
-  // 6. CUSTOMER REVIEWS (Public read, Admin publish/delete)
+  // 7. CUSTOMER REVIEWS (Public read, Admin publish/delete, Customer submit)
   // --------------------------------------------------------------------------
   app.get("/api/db/reviews", async (_req, res) => {
     try {
@@ -985,45 +1582,108 @@ export function registerDbRoutes(app: express.Express) {
     }
   });
 
-  app.post("/api/db/reviews", requireAdmin, async (req, res) => {
+  app.post("/api/db/reviews", requireAuth("any"), async (req: AuthedRequest, res) => {
     const r = req.body || {};
-    if (!r?.id || !r?.reviewerName || !r?.highlight || !r?.content) {
-      return res.status(400).json({ error: "Review details are required." });
+    const isAdmin = req.auth?.role === "admin";
+    const highlight = String(r.highlight || "").trim().slice(0, 140);
+    const content = String(r.content || "").trim().slice(0, 1500);
+    const rawRating = Number(r.rating ?? 5);
+
+    if (!Number.isFinite(rawRating) || rawRating < 1 || rawRating > 5) {
+      return res.status(400).json({ error: "Rating must be between 1 and 5." });
     }
+    if (!highlight || !content) {
+      return res.status(400).json({ error: "Review headline and content are required." });
+    }
+
     try {
       const pool = await ensurePgSchema();
-      const rating = Math.min(5, Math.max(1, Math.round(Number(r.rating ?? 5))));
-      const inserted = await pool.query(
-        `INSERT INTO reviews (
-          id, reviewer_name, reviewer_email, reviewer_phone, matched_user_id,
-          reviewer_avatar, role_or_company, product_id, product_name,
-          rating, highlight, content, created_at
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
-        ON CONFLICT (id) DO UPDATE SET
-          reviewer_name = EXCLUDED.reviewer_name,
-          rating = EXCLUDED.rating,
-          highlight = EXCLUDED.highlight,
-          content = EXCLUDED.content
-        RETURNING *`,
-        [
-          String(r.id),
-          String(r.reviewerName),
-          r.reviewerEmail || null,
-          r.reviewerPhone || null,
-          r.matchedUserId || null,
-          r.reviewerAvatar || null,
-          r.roleOrCompany || null,
-          r.productId || null,
-          r.productName || null,
-          rating,
-          String(r.highlight),
-          String(r.content),
-          String(r.createdAt || new Date().toISOString()),
-        ]
-      );
+      let reviewerName = String(r.reviewerName || "").trim();
+      let reviewerEmail = r.reviewerEmail ? String(r.reviewerEmail).trim() : null;
+      let reviewerPhone = r.reviewerPhone ? String(r.reviewerPhone).trim() : null;
+      let reviewerAvatar = r.reviewerAvatar ? String(r.reviewerAvatar).trim() : null;
+      let matchedUserId = r.matchedUserId ? String(r.matchedUserId).trim() : null;
+
+      if (!isAdmin) {
+        // Authenticated customer can only submit a new review under their own verified profile
+        const userRes = await pool.query("SELECT * FROM users WHERE id = $1 LIMIT 1", [
+          req.auth!.sub,
+        ]);
+        if (userRes.rows.length === 0) {
+          return res.status(403).json({ error: "Verified customer account required." });
+        }
+        const u = userRes.rows[0];
+        reviewerName = String(u.name);
+        reviewerEmail = String(u.email);
+        reviewerPhone = String(u.phone);
+        reviewerAvatar = u.avatar_url || null;
+        matchedUserId = String(u.id);
+      } else if (!reviewerName) {
+        return res.status(400).json({ error: "Reviewer name is required." });
+      }
+
+      const reviewId =
+        isAdmin && r.id
+          ? String(r.id)
+          : `rev_${Date.now().toString(36)}_${crypto.randomBytes(3).toString("hex")}`;
+      const rating = Math.min(5, Math.max(1, Math.round(rawRating)));
+
+      const inserted = isAdmin
+        ? await pool.query(
+            `INSERT INTO reviews (
+              id, reviewer_name, reviewer_email, reviewer_phone, matched_user_id,
+              reviewer_avatar, role_or_company, product_id, product_name,
+              rating, highlight, content, created_at
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+            ON CONFLICT (id) DO UPDATE SET
+              reviewer_name = EXCLUDED.reviewer_name,
+              rating = EXCLUDED.rating,
+              highlight = EXCLUDED.highlight,
+              content = EXCLUDED.content
+            RETURNING *`,
+            [
+              reviewId,
+              reviewerName,
+              reviewerEmail,
+              reviewerPhone,
+              matchedUserId,
+              reviewerAvatar,
+              r.roleOrCompany || null,
+              r.productId || null,
+              r.productName || null,
+              rating,
+              highlight,
+              content,
+              String(r.createdAt || new Date().toISOString()),
+            ]
+          )
+        : await pool.query(
+            `INSERT INTO reviews (
+              id, reviewer_name, reviewer_email, reviewer_phone, matched_user_id,
+              reviewer_avatar, role_or_company, product_id, product_name,
+              rating, highlight, content, created_at
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+            RETURNING *`,
+            [
+              reviewId,
+              reviewerName,
+              reviewerEmail,
+              reviewerPhone,
+              matchedUserId,
+              reviewerAvatar,
+              r.roleOrCompany || "Verified Customer",
+              r.productId || null,
+              r.productName || null,
+              rating,
+              highlight,
+              content,
+              new Date().toISOString().split("T")[0],
+            ]
+          );
+
       return res.status(201).json({ review: mapReviewRow(inserted.rows[0]) });
     } catch (err) {
-      return handleDbError(res, err, "Failed to publish review.");
+      return handleDbError(res, err, "Failed to save review.");
     }
   });
 

@@ -2,14 +2,26 @@ import express from "express";
 import crypto from "node:crypto";
 import Razorpay from "razorpay";
 import QRCode from "qrcode";
-import {
-  dispatchOrderNotificationsToUser,
-  OrderDispatchResponse,
-} from "./notificationRoutes";
 import { getPublicBaseUrl, PdfOrderItem } from "./pdfInvoice";
+import {
+  ensurePgSchema,
+  isPostgresConfigured,
+  parseCookies,
+  verifyAuthToken,
+} from "./pgDb";
+import {
+  confirmGatewayPaymentTransactional,
+  InsufficientStockError,
+  mapDbSessionRow,
+  PaymentConflictError,
+  PersistedPaymentSession,
+  processOutboxJobForOrder,
+  reconcileOrphanWebhookPaymentTransactional,
+  sweepDueOutboxJobs,
+} from "./fulfillmentOutbox";
 
 const DEFAULT_RAZORPAY_ME_URL = "https://razorpay.me/@johnraj";
-const SANDBOX_HMAC_KEY = "thread_den_razorpay_gateway_key_v1";
+const RAZORPAY_FETCH_TIMEOUT_MS = 15_000;
 
 export type AutoAmountMode = "razorpay_checkout" | "upi_intent" | "manual_handle";
 
@@ -27,21 +39,22 @@ function getMerchantUpiVpa(): string | null {
   return vpa && vpa.includes("@") ? vpa : null;
 }
 
-function getRazorpayCredentials(): {
+export function getRazorpayCredentials(): {
   keyId: string | null;
   keySecret: string | null;
   webhookSecret: string | null;
   configured: boolean;
+  webhookConfigured: boolean;
 } {
   const keyId = process.env.RAZORPAY_KEY_ID?.trim() || null;
   const keySecret = process.env.RAZORPAY_KEY_SECRET?.trim() || null;
-  const webhookSecret =
-    process.env.RAZORPAY_WEBHOOK_SECRET?.trim() || keySecret || null;
+  const webhookSecret = process.env.RAZORPAY_WEBHOOK_SECRET?.trim() || null;
   return {
     keyId,
     keySecret,
     webhookSecret,
     configured: Boolean(keyId && keySecret),
+    webhookConfigured: Boolean(webhookSecret),
   };
 }
 
@@ -80,6 +93,9 @@ function verifyRazorpayHmacSignature(
 }
 
 function mapRazorpaySdkError(err: any): { status: number; message: string } {
+  if (err instanceof InsufficientStockError || err instanceof PaymentConflictError) {
+    return { status: err.statusCode, message: err.message };
+  }
   const statusCode = Number(err?.statusCode || err?.status || 0);
   const desc =
     err?.error?.description ||
@@ -92,7 +108,7 @@ function mapRazorpaySdkError(err: any): { status: number; message: string } {
       String(desc)
     );
   return {
-    status: isAuth ? 401 : 500,
+    status: isAuth ? 401 : statusCode >= 400 && statusCode < 600 ? statusCode : 500,
     message: String(desc),
   };
 }
@@ -149,78 +165,226 @@ function isValidUpiUtrOrPaymentId(ref: string): boolean {
   return isValidRazorpayPaymentId(cleaned) || /^[A-Za-z0-9]{10,28}$/.test(cleaned);
 }
 
-interface PendingGatewaySession {
-  orderId: string;
-  localOrderId: string;
-  billNumber: string;
-  amount: number;
-  amountInPaise: number;
-  currency: string;
-  currencySymbol: string;
-  brandName: string;
-  paymentChannel: "upi" | "card" | "cod";
-  deliveryMethod: "pickup" | "delivery";
-  customer: {
-    name: string;
-    email: string;
-    phone: string;
-    address?: string;
-  };
-  items: PdfOrderItem[];
-  razorpayMeUrl: string;
-  paymentLinkId?: string;
-  paymentLinkUrl?: string;
-  upiIntentUrl?: string;
-  autoAmountMode: AutoAmountMode;
-  createdAtMs: number;
-  gatewayConfirmed: boolean;
-  razorpayPaymentId?: string;
-  razorpaySignature?: string;
-  verificationSource?: string;
-  confirmedAt?: string;
-  baseUrl?: string;
-  confirmedAtMs?: number;
-  dispatchResult?: OrderDispatchResponse;
+function resolveCustomerUserId(req: express.Request): string | undefined {
+  const header = req.headers.authorization;
+  if (header && header.startsWith("Bearer ")) {
+    const token = header.slice("Bearer ".length).trim();
+    const payload = token ? verifyAuthToken(token) : null;
+    if (payload?.role === "customer") return payload.sub;
+  }
+  const cookies = parseCookies(req.headers.cookie);
+  const cookieToken = cookies["td_customer_session"];
+  const payload = cookieToken ? verifyAuthToken(cookieToken) : null;
+  return payload?.role === "customer" ? payload.sub : undefined;
 }
 
-const MAX_PENDING_SESSIONS = 400;
-const UNCONFIRMED_SESSION_TTL_MS = 2 * 60 * 60 * 1000;
-const CONFIRMED_SESSION_TTL_MS = 30 * 60 * 1000;
-const SESSION_CLEANUP_INTERVAL_MS = 5 * 60 * 1000;
-const RAZORPAY_FETCH_TIMEOUT_MS = 15_000;
+// ============================================================================
+// PostgreSQL Persistence Helpers (Sole Source of Truth Across Instances)
+// ============================================================================
 
-const pendingSessions = new Map<string, PendingGatewaySession>();
+async function saveSessionToPg(session: PersistedPaymentSession): Promise<void> {
+  const pool = await ensurePgSchema();
+  await pool.query(
+    `INSERT INTO payment_sessions (
+      order_id, local_order_id, user_id, bill_number, amount, amount_in_paise,
+      currency, currency_symbol, brand_name, payment_channel, delivery_method,
+      customer_json, items_json, razorpay_me_url, payment_link_id, payment_link_url,
+      upi_intent_url, auto_amount_mode, gateway_confirmed, verification_status,
+      submitted_reference, razorpay_payment_id, razorpay_signature, verification_source,
+      confirmed_at, base_url, dispatch_result, updated_at
+    ) VALUES (
+      $1, $2, $3, $4, $5, $6,
+      $7, $8, $9, $10, $11,
+      $12::jsonb, $13::jsonb, $14, $15, $16,
+      $17, $18, $19, $20,
+      $21, $22, $23, $24,
+      $25, $26, $27::jsonb, NOW()
+    )
+    ON CONFLICT (order_id) DO UPDATE SET
+      user_id = COALESCE(payment_sessions.user_id, EXCLUDED.user_id),
+      gateway_confirmed = payment_sessions.gateway_confirmed OR EXCLUDED.gateway_confirmed,
+      verification_status = CASE
+        WHEN payment_sessions.gateway_confirmed THEN payment_sessions.verification_status
+        ELSE EXCLUDED.verification_status
+      END,
+      submitted_reference = COALESCE(EXCLUDED.submitted_reference, payment_sessions.submitted_reference),
+      razorpay_payment_id = COALESCE(EXCLUDED.razorpay_payment_id, payment_sessions.razorpay_payment_id),
+      razorpay_signature = COALESCE(EXCLUDED.razorpay_signature, payment_sessions.razorpay_signature),
+      verification_source = COALESCE(EXCLUDED.verification_source, payment_sessions.verification_source),
+      confirmed_at = COALESCE(EXCLUDED.confirmed_at, payment_sessions.confirmed_at),
+      base_url = COALESCE(EXCLUDED.base_url, payment_sessions.base_url),
+      dispatch_result = COALESCE(EXCLUDED.dispatch_result, payment_sessions.dispatch_result),
+      items_json = EXCLUDED.items_json,
+      updated_at = NOW()`,
+    [
+      session.orderId,
+      session.localOrderId,
+      session.userId || null,
+      session.billNumber,
+      session.amount,
+      session.amountInPaise,
+      session.currency,
+      session.currencySymbol,
+      session.brandName,
+      session.paymentChannel,
+      session.deliveryMethod,
+      JSON.stringify(session.customer || {}),
+      JSON.stringify(session.items || []),
+      session.razorpayMeUrl || null,
+      session.paymentLinkId || null,
+      session.paymentLinkUrl || null,
+      session.upiIntentUrl || null,
+      session.autoAmountMode || null,
+      session.gatewayConfirmed,
+      session.verificationStatus || "pending",
+      session.submittedReference || null,
+      session.razorpayPaymentId || null,
+      session.razorpaySignature || null,
+      session.verificationSource || null,
+      session.confirmedAt || null,
+      session.baseUrl || null,
+      session.dispatchResult ? JSON.stringify(session.dispatchResult) : null,
+    ]
+  );
+}
 
-function prunePendingSessions(now = Date.now()): void {
-  for (const [key, sess] of pendingSessions.entries()) {
-    const age = sess.gatewayConfirmed
-      ? now - (sess.confirmedAtMs || sess.createdAtMs)
-      : now - sess.createdAtMs;
-    const ttl = sess.gatewayConfirmed
-      ? CONFIRMED_SESSION_TTL_MS
-      : UNCONFIRMED_SESSION_TTL_MS;
-    if (age > ttl) {
-      pendingSessions.delete(key);
+async function getSessionFromPg(
+  orderId: string
+): Promise<PersistedPaymentSession | undefined> {
+  if (!isPostgresConfigured() || !orderId) return undefined;
+  const pool = await ensurePgSchema();
+  const res = await pool.query(
+    "SELECT * FROM payment_sessions WHERE order_id = $1 LIMIT 1",
+    [orderId]
+  );
+  if (res.rows.length > 0) {
+    return mapDbSessionRow(res.rows[0]);
+  }
+  return undefined;
+}
+
+async function findSessionForWebhook(params: {
+  rzpOrderId?: string;
+  paymentLinkId?: string;
+  billNumber?: string;
+  amountInPaise: number;
+  email: string;
+  phoneDigits: string;
+}): Promise<PersistedPaymentSession | undefined> {
+  if (!isPostgresConfigured()) return undefined;
+  const pool = await ensurePgSchema();
+
+  if (params.rzpOrderId) {
+    const direct = await getSessionFromPg(params.rzpOrderId);
+    if (direct) return direct;
+  }
+
+  if (params.paymentLinkId) {
+    const r = await pool.query(
+      "SELECT * FROM payment_sessions WHERE payment_link_id = $1 LIMIT 1",
+      [params.paymentLinkId]
+    );
+    if (r.rows.length > 0) return mapDbSessionRow(r.rows[0]);
+  }
+
+  // If Razorpay sent a specific Checkout order_id that didn't match any session above,
+  // do NOT fallback-match an unrelated session by email/phone. Let safe transactional
+  // reconciliation inspect the orders table by razorpay_order_id or queue for admin review.
+  if (params.rzpOrderId && params.rzpOrderId.startsWith("order_") && !params.rzpOrderId.startsWith("order_rzp_")) {
+    return undefined;
+  }
+
+  if (params.billNumber) {
+    const r = await pool.query(
+      "SELECT * FROM payment_sessions WHERE bill_number = $1 LIMIT 1",
+      [params.billNumber]
+    );
+    if (r.rows.length > 0) return mapDbSessionRow(r.rows[0]);
+  }
+
+  const recent = await pool.query(
+    `SELECT * FROM payment_sessions
+     WHERE gateway_confirmed = FALSE
+       AND auto_amount_mode <> 'razorpay_checkout'
+       AND amount_in_paise = $1
+       AND created_ts >= NOW() - INTERVAL '2 hours'
+     ORDER BY created_ts DESC
+     LIMIT 25`,
+    [params.amountInPaise]
+  );
+  for (const row of recent.rows) {
+    const mapped = mapDbSessionRow(row);
+    const sEmail = mapped.customer.email.trim().toLowerCase();
+    const sDigits = normalizePhoneDigits(mapped.customer.phone);
+    if (
+      (sEmail && params.email && sEmail === params.email) ||
+      (sDigits && params.phoneDigits && sDigits === params.phoneDigits)
+    ) {
+      return mapped;
     }
   }
-  while (pendingSessions.size > MAX_PENDING_SESSIONS) {
-    const oldestKey = pendingSessions.keys().next().value;
-    if (!oldestKey) break;
-    pendingSessions.delete(oldestKey);
-  }
+
+  return undefined;
 }
 
-setInterval(() => {
-  prunePendingSessions();
-}, SESSION_CLEANUP_INTERVAL_MS).unref();
+async function isPaymentBoundToDifferentOrder(
+  paymentId: string,
+  expectedOrderId?: string
+): Promise<boolean> {
+  if (!paymentId || !isPostgresConfigured()) return false;
+  const pool = await ensurePgSchema();
+  const sessRes = await pool.query(
+    `SELECT order_id FROM payment_sessions
+     WHERE razorpay_payment_id = $1 AND gateway_confirmed = TRUE
+     LIMIT 1`,
+    [paymentId]
+  );
+  if (sessRes.rows.length > 0 && sessRes.rows[0].order_id !== expectedOrderId) {
+    return true;
+  }
+  const ordRes = await pool.query(
+    `SELECT razorpay_order_id FROM orders
+     WHERE razorpay_payment_id = $1 AND payment_status = 'paid'
+     LIMIT 1`,
+    [paymentId]
+  );
+  if (
+    ordRes.rows.length > 0 &&
+    ordRes.rows[0].razorpay_order_id &&
+    ordRes.rows[0].razorpay_order_id !== expectedOrderId
+  ) {
+    return true;
+  }
+  return false;
+}
 
+/**
+ * Strictly validates a Razorpay payment against Razorpay's REST API:
+ * - Verifies payment exists
+ * - Strictly enforces expected amount (in paise) and currency
+ * - Strictly enforces order association (when required or present on payment)
+ * - Captures if still authorized, and requires final status === 'captured'
+ */
 async function verifyOrCapturePaymentWithRazorpayApi(params: {
   paymentId: string;
-  expectedAmountInPaise?: number;
+  expectedAmountInPaise: number;
+  expectedCurrency?: string;
+  expectedOrderId?: string;
+  requireOrderMatch?: boolean;
+  minCreatedAtSec?: number;
   keyId: string;
   keySecret: string;
 }): Promise<{ ok: boolean; status?: string; payment?: any; error?: string }> {
-  const { paymentId, expectedAmountInPaise, keyId, keySecret } = params;
+  const {
+    paymentId,
+    expectedAmountInPaise,
+    expectedCurrency = "INR",
+    expectedOrderId,
+    requireOrderMatch = true,
+    minCreatedAtSec,
+    keyId,
+    keySecret,
+  } = params;
   const authToken = Buffer.from(`${keyId}:${keySecret}`).toString("base64");
 
   const getResp = await fetch(
@@ -244,20 +408,51 @@ async function verifyOrCapturePaymentWithRazorpayApi(params: {
     };
   }
 
-  if (
-    expectedAmountInPaise &&
-    Number(paymentData.amount) > 0 &&
-    Number(paymentData.amount) !== expectedAmountInPaise
-  ) {
+  const actualCurrency = String(paymentData.currency || "").toUpperCase();
+  const targetCurrency = String(expectedCurrency || "INR").toUpperCase();
+  if (actualCurrency !== targetCurrency) {
+    return {
+      ok: false,
+      error: `Payment currency mismatch in Razorpay gateway (expected ${targetCurrency}, received ${actualCurrency || "unknown"}).`,
+    };
+  }
+
+  const actualAmount = Number(paymentData.amount);
+  if (!Number.isFinite(actualAmount) || actualAmount !== expectedAmountInPaise) {
     return {
       ok: false,
       error: `Payment amount mismatch in Razorpay gateway (expected ${
         expectedAmountInPaise / 100
-      }, received ${Number(paymentData.amount) / 100}).`,
+      } ${targetCurrency}, received ${actualAmount / 100} ${actualCurrency}).`,
     };
   }
 
-  // If authorized, capture it automatically via Razorpay Gateway API
+  const actualOrderId = paymentData.order_id ? String(paymentData.order_id) : "";
+  if (requireOrderMatch && expectedOrderId) {
+    if (actualOrderId !== expectedOrderId) {
+      return {
+        ok: false,
+        error: `Payment ${paymentId} does not belong to Razorpay order ${expectedOrderId}.`,
+      };
+    }
+  } else if (actualOrderId && expectedOrderId && actualOrderId !== expectedOrderId) {
+    return {
+      ok: false,
+      error: `Payment ${paymentId} belongs to a different Razorpay order (${actualOrderId}).`,
+    };
+  }
+
+  if (
+    !actualOrderId &&
+    minCreatedAtSec &&
+    Number(paymentData.created_at || 0) < minCreatedAtSec
+  ) {
+    return {
+      ok: false,
+      error: "Razorpay payment predates this checkout session and cannot be applied.",
+    };
+  }
+
   if (paymentData.status === "authorized") {
     const capResp = await fetch(
       `https://api.razorpay.com/v1/payments/${encodeURIComponent(paymentId)}/capture`,
@@ -268,8 +463,8 @@ async function verifyOrCapturePaymentWithRazorpayApi(params: {
           "Content-Type": "application/json",
         },
         body: JSON.stringify({
-          amount: paymentData.amount,
-          currency: paymentData.currency || "INR",
+          amount: expectedAmountInPaise,
+          currency: targetCurrency,
         }),
         signal: AbortSignal.timeout(RAZORPAY_FETCH_TIMEOUT_MS),
       }
@@ -278,6 +473,13 @@ async function verifyOrCapturePaymentWithRazorpayApi(params: {
     if (capResp.ok && capData?.status === "captured") {
       return { ok: true, status: "captured", payment: capData };
     }
+    return {
+      ok: false,
+      status: capData?.status || "authorized",
+      error:
+        capData?.error?.description ||
+        "Razorpay payment authorization could not be captured.",
+    };
   }
 
   if (paymentData.status !== "captured") {
@@ -291,87 +493,22 @@ async function verifyOrCapturePaymentWithRazorpayApi(params: {
   return { ok: true, status: "captured", payment: paymentData };
 }
 
-async function finalizeSessionAndDispatch(
-  session: PendingGatewaySession,
-  paymentId: string,
-  signature: string | undefined,
-  verificationSource: string
-) {
-  session.gatewayConfirmed = true;
-  session.razorpayPaymentId = paymentId;
-  session.razorpaySignature = signature;
-  session.verificationSource = verificationSource;
-  session.confirmedAt = session.confirmedAt || new Date().toISOString();
-  session.confirmedAtMs = session.confirmedAtMs || Date.now();
-
-  if (!session.dispatchResult && session.items.length > 0 && session.customer.name) {
-    const currentDate = new Date().toLocaleDateString("en-IN", {
-      day: "numeric",
-      month: "short",
-      year: "numeric",
-      hour: "2-digit",
-      minute: "2-digit",
-      second: "2-digit",
-    });
-
-    const fullDispatch = await dispatchOrderNotificationsToUser({
-      order: {
-        id: session.localOrderId,
-        customerName: session.customer.name,
-        customerPhone: session.customer.phone,
-        customerEmail: session.customer.email,
-        customerAddress:
-          session.deliveryMethod === "delivery" ? session.customer.address : undefined,
-        deliveryMethod: session.deliveryMethod,
-        items: session.items,
-        totalAmount: session.amount,
-        status: "completed",
-        createdAt: currentDate,
-        paymentChannel: session.paymentChannel === "card" ? "card" : "upi",
-        paymentMethod:
-          session.paymentChannel === "card"
-            ? `Razorpay Card (${getRazorpayHandle(session.razorpayMeUrl)})`
-            : session.autoAmountMode === "upi_intent"
-            ? "UPI Direct Exact-Amount"
-            : `Razorpay UPI (${getRazorpayHandle(session.razorpayMeUrl)})`,
-        paymentStatus: "paid",
-        transactionId: paymentId,
-        billNumber: session.billNumber,
-        razorpayOrderId: session.orderId,
-        razorpayPaymentId: paymentId,
-        razorpaySignature: signature,
-        razorpayMeUrl: session.paymentLinkUrl || session.razorpayMeUrl,
-        gatewayConfirmedAt: session.confirmedAt,
-      },
-      currencySymbol: session.currencySymbol,
-      brandName: session.brandName,
-      baseUrl: session.baseUrl,
-    });
-
-    const { generatedBillText: _omitText, whatsappText: _omitWa, ...compactDispatch } = fullDispatch;
-    session.dispatchResult = compactDispatch;
-    session.items = [];
-  }
-
-  return session;
-}
-
 export function registerRazorpayRoutes(app: express.Application) {
   /**
-   * Public Razorpay gateway configuration
+   * Public Razorpay gateway configuration (no secrets exposed)
    */
   app.get("/api/payments/razorpay/config", (_req, res) => {
-    const { keyId, configured, webhookSecret } = getRazorpayCredentials();
+    const { keyId, configured, webhookConfigured } = getRazorpayCredentials();
     const razorpayMeUrl = getRazorpayMeUrl();
     const razorpayHandle = getRazorpayHandle(razorpayMeUrl);
     const merchantUpiVpa = getMerchantUpiVpa();
     const autoAmountMode = resolveAutoAmountMode(configured, merchantUpiVpa);
 
     res.json({
-      configured: true,
+      configured,
       sdkConfigured: configured,
       apiVerificationEnabled: configured,
-      webhookConfigured: Boolean(webhookSecret),
+      webhookConfigured,
       upiVpaConfigured: Boolean(merchantUpiVpa),
       mode: configured ? "live_sdk" : "razorpay_me",
       autoAmountMode,
@@ -383,10 +520,17 @@ export function registerRazorpayRoutes(app: express.Application) {
   });
 
   /**
-   * Create a Razorpay billing order / locked-amount Payment Link / UPI intent session.
+   * Create a Razorpay billing order / Payment Link / UPI intent session persisted in PostgreSQL.
    */
   app.post("/api/payments/razorpay/create-order", async (req, res) => {
     try {
+      if (!isPostgresConfigured()) {
+        return res.status(503).json({
+          error:
+            "PostgreSQL database is not configured. Payment sessions require persistent PostgreSQL storage.",
+        });
+      }
+
       const {
         amount,
         currency = "INR",
@@ -411,6 +555,11 @@ export function registerRazorpayRoutes(app: express.Application) {
         itemsCount?: number;
       };
 
+      const normalizedCurrency = String(currency || "INR").trim().toUpperCase();
+      if (normalizedCurrency !== "INR") {
+        return res.status(400).json({ error: "Unsupported payment currency." });
+      }
+
       const numericAmount = Number(amount);
       if (!Number.isFinite(numericAmount) || numericAmount <= 0) {
         return res.status(400).json({ error: "Invalid payment amount." });
@@ -423,9 +572,58 @@ export function registerRazorpayRoutes(app: express.Application) {
         });
       }
 
+      // Validate catalog stock availability & price consistency against PostgreSQL before creating payment order
+      const pool = await ensurePgSchema();
+      const safeItems = Array.isArray(items) ? items.slice(0, 50) : [];
+      if (safeItems.length > 0) {
+        const qtyByProduct = new Map<string, number>();
+        for (const item of safeItems) {
+          const productId = String(item?.productId || "").trim();
+          const qty = Math.floor(Number(item?.quantity || 0));
+          if (!productId || !Number.isFinite(qty) || qty <= 0) {
+            return res.status(400).json({ error: "Invalid cart item or quantity." });
+          }
+          qtyByProduct.set(productId, (qtyByProduct.get(productId) || 0) + qty);
+        }
+
+        const prodIds = Array.from(qtyByProduct.keys());
+        const prodRows = await pool.query(
+          "SELECT id, name, price, stock_count, is_available FROM products WHERE id = ANY($1::text[])",
+          [prodIds]
+        );
+        const prodMap = new Map<string, any>(prodRows.rows.map((r) => [String(r.id), r]));
+
+        let expectedCatalogSubtotal = 0;
+
+        for (const [productId, totalQty] of qtyByProduct.entries()) {
+          const prod = prodMap.get(productId);
+          if (!prod) {
+            return res.status(409).json({
+              error: `Product "${productId}" does not exist or is no longer available.`,
+            });
+          }
+          const available = Number(prod.stock_count ?? 0);
+          if (!prod.is_available || available < totalQty) {
+            return res.status(409).json({
+              error: `Insufficient stock for "${prod.name}". Only ${available} unit(s) remaining.`,
+            });
+          }
+          expectedCatalogSubtotal += Number(prod.price) * totalQty;
+        }
+
+        const deliveryFee = deliveryMethod === "delivery" ? 100 : 0;
+        const expectedTotalPaise = Math.round((expectedCatalogSubtotal + deliveryFee) * 100);
+        if (expectedTotalPaise !== amountInPaise) {
+          return res.status(400).json({
+            error: "Cart total mismatch with current catalog pricing. Please refresh your bag.",
+          });
+        }
+      }
+
       const receiptId = receipt || `rcpt_td_${Date.now()}`;
       const billNumber = generateBillNumber(receiptId);
       const localOrderId = `ORD-${Math.floor(100000 + Math.random() * 900000)}`;
+      const userId = resolveCustomerUserId(req);
       const { keyId, keySecret, configured } = getRazorpayCredentials();
       const razorpayMeUrl = getRazorpayMeUrl();
       const razorpayHandle = getRazorpayHandle(razorpayMeUrl);
@@ -448,7 +646,7 @@ export function registerRazorpayRoutes(app: express.Application) {
         try {
           rzpData = await razorpay.orders.create({
             amount: amountInPaise,
-            currency,
+            currency: normalizedCurrency,
             receipt: receiptId.slice(0, 40),
             payment_capture: true,
             notes: {
@@ -480,12 +678,12 @@ export function registerRazorpayRoutes(app: express.Application) {
         orderId = String(rzpData.id);
         mode = "live_sdk";
 
-        // Also create a hosted locked-amount Razorpay Payment Link (short_url) as seamless backup / direct open
+        // Backup locked-amount Razorpay Payment Link
         try {
           const formattedContact = formatContactForRazorpay(customer?.phone);
           const linkPayload: Record<string, any> = {
             amount: amountInPaise,
-            currency,
+            currency: normalizedCurrency,
             accept_partial: false,
             reference_id: billNumber.slice(0, 40),
             description: `${brandName} Order ${localOrderId} (${billNumber})`,
@@ -524,7 +722,7 @@ export function registerRazorpayRoutes(app: express.Application) {
             paymentLinkUrl = String(linkData.short_url);
           }
         } catch {
-          // Hosted Payment Link is additive; embedded Checkout order already succeeded
+          // Hosted Payment Link is additive
         }
       } else {
         orderId = `order_rzp_${Date.now().toString(36)}_${crypto
@@ -546,14 +744,14 @@ export function registerRazorpayRoutes(app: express.Application) {
         }).catch(() => undefined);
       }
 
-      prunePendingSessions();
-      pendingSessions.set(orderId, {
+      const newSession: PersistedPaymentSession = {
         orderId,
         localOrderId,
+        userId,
         billNumber,
         amount: numericAmount,
         amountInPaise,
-        currency,
+        currency: normalizedCurrency,
         currencySymbol,
         brandName,
         paymentChannel,
@@ -564,7 +762,7 @@ export function registerRazorpayRoutes(app: express.Application) {
           phone: customer?.phone || "",
           address: customer?.address,
         },
-        items: Array.isArray(items) ? items.slice(0, 50) : [],
+        items: safeItems,
         razorpayMeUrl,
         paymentLinkId,
         paymentLinkUrl,
@@ -572,8 +770,11 @@ export function registerRazorpayRoutes(app: express.Application) {
         autoAmountMode,
         createdAtMs: Date.now(),
         gatewayConfirmed: false,
+        verificationStatus: "pending",
         baseUrl,
-      });
+      };
+
+      await saveSessionToPg(newSession);
 
       return res.json({
         mode,
@@ -589,7 +790,7 @@ export function registerRazorpayRoutes(app: express.Application) {
         order_id: orderId,
         localOrderId,
         amount: amountInPaise,
-        currency,
+        currency: normalizedCurrency,
         receipt: receiptId,
         billNumber,
         paymentChannel,
@@ -608,11 +809,22 @@ export function registerRazorpayRoutes(app: express.Application) {
    */
   app.post("/api/create-order", async (req, res) => {
     try {
+      if (!isPostgresConfigured()) {
+        return res.status(503).json({
+          error: "PostgreSQL database is not configured.",
+        });
+      }
+
       const { amount, currency = "INR", receipt } = (req.body || {}) as {
         amount?: number;
         currency?: string;
         receipt?: string;
       };
+
+      const normalizedCurrency = String(currency || "INR").trim().toUpperCase();
+      if (normalizedCurrency !== "INR") {
+        return res.status(400).json({ error: "Unsupported payment currency." });
+      }
 
       const amountInPaise = Math.round(Number(amount));
       if (!Number.isFinite(amountInPaise) || amountInPaise < 100) {
@@ -628,12 +840,37 @@ export function registerRazorpayRoutes(app: express.Application) {
         });
       }
 
+      const receiptId = (receipt ? String(receipt) : `rcpt_${Date.now()}`).slice(0, 40);
       const razorpay = getRazorpayClient(keyId, keySecret);
       const order = await razorpay.orders.create({
         amount: amountInPaise,
-        currency: String(currency || "INR").toUpperCase(),
-        receipt: (receipt ? String(receipt) : `rcpt_${Date.now()}`).slice(0, 40),
+        currency: normalizedCurrency,
+        receipt: receiptId,
         payment_capture: true,
+      });
+
+      const billNumber = generateBillNumber(receiptId);
+      const localOrderId = `ORD-${Math.floor(100000 + Math.random() * 900000)}`;
+      await saveSessionToPg({
+        orderId: String(order.id),
+        localOrderId,
+        userId: resolveCustomerUserId(req),
+        billNumber,
+        amount: amountInPaise / 100,
+        amountInPaise,
+        currency: normalizedCurrency,
+        currencySymbol: "₹",
+        brandName: "THREAD DEN",
+        paymentChannel: "upi",
+        deliveryMethod: "delivery",
+        customer: { name: "", email: "", phone: "" },
+        items: [],
+        razorpayMeUrl: getRazorpayMeUrl(),
+        autoAmountMode: "razorpay_checkout",
+        createdAtMs: Date.now(),
+        gatewayConfirmed: false,
+        verificationStatus: "pending",
+        baseUrl: getPublicBaseUrl(req),
       });
 
       return res.json({
@@ -651,10 +888,18 @@ export function registerRazorpayRoutes(app: express.Application) {
   });
 
   /**
-   * Standard Razorpay HMAC-SHA256 Payment Signature Verification Endpoint
+   * Standard Razorpay HMAC-SHA256 + Gateway REST API Verification Endpoint
    */
   app.post("/api/verify-payment", async (req, res) => {
     try {
+      if (!isPostgresConfigured()) {
+        return res.status(503).json({
+          success: false,
+          verified: false,
+          error: "PostgreSQL database is not configured.",
+        });
+      }
+
       const { razorpay_order_id, razorpay_payment_id, razorpay_signature } =
         (req.body || {}) as {
           razorpay_order_id?: string;
@@ -671,8 +916,8 @@ export function registerRazorpayRoutes(app: express.Application) {
         });
       }
 
-      const { keySecret, configured } = getRazorpayCredentials();
-      if (!configured || !keySecret) {
+      const { keyId, keySecret, configured } = getRazorpayCredentials();
+      if (!configured || !keyId || !keySecret) {
         return res.status(401).json({
           success: false,
           verified: false,
@@ -680,10 +925,23 @@ export function registerRazorpayRoutes(app: express.Application) {
         });
       }
 
+      const orderId = String(razorpay_order_id).trim();
+      const paymentId = String(razorpay_payment_id).trim();
+      const signature = String(razorpay_signature).trim();
+
+      const session = await getSessionFromPg(orderId);
+      if (!session) {
+        return res.status(404).json({
+          success: false,
+          verified: false,
+          error: "Checkout payment session not found.",
+        });
+      }
+
       const isValid = verifyRazorpayHmacSignature(
-        String(razorpay_order_id),
-        String(razorpay_payment_id),
-        String(razorpay_signature),
+        orderId,
+        paymentId,
+        signature,
         keySecret
       );
 
@@ -695,33 +953,59 @@ export function registerRazorpayRoutes(app: express.Application) {
         });
       }
 
-      const session = pendingSessions.get(String(razorpay_order_id));
-      if (session) {
-        session.baseUrl = getPublicBaseUrl(req);
-        if (!session.gatewayConfirmed) {
-          await finalizeSessionAndDispatch(
-            session,
-            String(razorpay_payment_id),
-            String(razorpay_signature),
-            "razorpay_standard_checkout"
-          );
-        }
+      const apiCheck = await verifyOrCapturePaymentWithRazorpayApi({
+        paymentId,
+        expectedOrderId: orderId,
+        requireOrderMatch: true,
+        expectedAmountInPaise: session.amountInPaise,
+        expectedCurrency: session.currency,
+        keyId,
+        keySecret,
+      });
+      if (!apiCheck.ok) {
+        return res.status(400).json({
+          success: false,
+          verified: false,
+          error: apiCheck.error || "Razorpay gateway did not confirm payment capture.",
+        });
       }
+
+      const baseUrl = getPublicBaseUrl(req);
+      const result = await confirmGatewayPaymentTransactional({
+        razorpayOrderId: orderId,
+        paymentId,
+        signature,
+        verificationSource: "razorpay_standard_checkout",
+        baseUrl,
+        razorpayHandle: getRazorpayHandle(session.razorpayMeUrl || getRazorpayMeUrl()),
+      });
+
+      const dispatchResult =
+        result.dispatchResult ||
+        (await processOutboxJobForOrder(result.session.localOrderId, baseUrl)) ||
+        result.session.dispatchResult;
 
       return res.json({
         success: true,
         verified: true,
         gatewayConfirmed: true,
-        razorpay_order_id,
-        razorpay_payment_id,
-        razorpay_signature,
-        localOrderId: session?.localOrderId,
-        billNumber: session?.billNumber,
-        pdfUrl: session?.dispatchResult?.pdfUrl,
-        pdfFilename: session?.dispatchResult?.pdfFilename,
-        dispatchStatus: session?.dispatchResult,
+        razorpay_order_id: orderId,
+        razorpay_payment_id: result.session.razorpayPaymentId || paymentId,
+        razorpay_signature: result.session.razorpaySignature || signature,
+        localOrderId: result.session.localOrderId,
+        billNumber: result.session.billNumber,
+        pdfUrl: dispatchResult?.pdfUrl,
+        pdfFilename: dispatchResult?.pdfFilename,
+        dispatchStatus: dispatchResult,
       });
     } catch (err: any) {
+      if (err instanceof InsufficientStockError || err instanceof PaymentConflictError) {
+        return res.status(err.statusCode).json({
+          success: false,
+          verified: false,
+          error: err.message,
+        });
+      }
       console.error("Standard /api/verify-payment error:", err);
       return res.status(500).json({
         success: false,
@@ -732,15 +1016,26 @@ export function registerRazorpayRoutes(app: express.Application) {
   });
 
   /**
-   * Poll live Razorpay Gateway status for an initiated order (supports webhook, Orders API, Payment Links API)
+   * Poll live Razorpay Gateway status from PostgreSQL + verified Razorpay REST API.
    */
   app.get("/api/payments/razorpay/gateway-status/:orderId", async (req, res) => {
     try {
+      if (!isPostgresConfigured()) {
+        return res.status(503).json({
+          exists: false,
+          gatewayConfirmed: false,
+          error: "PostgreSQL database is not configured.",
+        });
+      }
+
       const orderId = String(req.params.orderId || "").trim();
-      const session = pendingSessions.get(orderId);
+      let session = await getSessionFromPg(orderId);
       if (!session) {
         return res.status(404).json({ exists: false, gatewayConfirmed: false });
       }
+
+      const baseUrl = getPublicBaseUrl(req);
+      const razorpayHandle = getRazorpayHandle(session.razorpayMeUrl || getRazorpayMeUrl());
 
       if (!session.gatewayConfirmed) {
         const { keyId, keySecret, configured } = getRazorpayCredentials();
@@ -758,23 +1053,33 @@ export function registerRazorpayRoutes(app: express.Application) {
             ).catch(() => null);
             const ordPayData = ordPayResp ? await ordPayResp.json().catch(() => ({})) : {};
             const captured = Array.isArray(ordPayData?.items)
-              ? ordPayData.items.find((p: any) => p.status === "captured")
+              ? ordPayData.items.find(
+                  (p: any) =>
+                    p.status === "captured" &&
+                    Number(p.amount) === session!.amountInPaise &&
+                    String(p.currency || "").toUpperCase() === session!.currency.toUpperCase() &&
+                    String(p.order_id || "") === orderId
+                )
               : null;
-            if (captured?.id) {
+
+            if (captured?.id && !(await isPaymentBoundToDifferentOrder(captured.id, orderId))) {
               const sig = crypto
                 .createHmac("sha256", keySecret)
                 .update(`${orderId}|${captured.id}`)
                 .digest("hex");
-              await finalizeSessionAndDispatch(
-                session,
-                captured.id,
-                sig,
-                "razorpay_gateway_api"
-              );
+              const confirmed = await confirmGatewayPaymentTransactional({
+                razorpayOrderId: orderId,
+                paymentId: String(captured.id),
+                signature: sig,
+                verificationSource: "razorpay_gateway_api",
+                baseUrl,
+                razorpayHandle,
+              });
+              session = confirmed.session;
             }
           }
 
-          // 2) Check locked-amount Razorpay Hosted Payment Link status if one was created
+          // 2) Check locked-amount Razorpay Hosted Payment Link status
           if (!session.gatewayConfirmed && session.paymentLinkId) {
             const plResp = await fetch(
               `https://api.razorpay.com/v1/payment_links/${encodeURIComponent(session.paymentLinkId)}`,
@@ -786,22 +1091,41 @@ export function registerRazorpayRoutes(app: express.Application) {
             const plData = plResp ? await plResp.json().catch(() => ({})) : {};
             if (plData?.status === "paid") {
               const payEntry = Array.isArray(plData?.payments) ? plData.payments[0] : null;
-              const payId = payEntry?.payment_id || `pay_${session.paymentLinkId.replace(/^plink_/, "")}`;
-              const sig = crypto
-                .createHmac("sha256", keySecret)
-                .update(`${orderId}|${payId}`)
-                .digest("hex");
-              await finalizeSessionAndDispatch(
-                session,
-                payId,
-                sig,
-                "razorpay_payment_link_api"
-              );
+              const payId = payEntry?.payment_id ? String(payEntry.payment_id) : "";
+              if (payId && !(await isPaymentBoundToDifferentOrder(payId, orderId))) {
+                const payCheck = await verifyOrCapturePaymentWithRazorpayApi({
+                  paymentId: payId,
+                  expectedAmountInPaise: session.amountInPaise,
+                  expectedCurrency: session.currency,
+                  expectedOrderId: orderId,
+                  requireOrderMatch: false,
+                  keyId,
+                  keySecret,
+                });
+                if (payCheck.ok) {
+                  const sig = crypto
+                    .createHmac("sha256", keySecret)
+                    .update(`${orderId}|${payId}`)
+                    .digest("hex");
+                  const confirmed = await confirmGatewayPaymentTransactional({
+                    razorpayOrderId: orderId,
+                    paymentId: payId,
+                    signature: sig,
+                    verificationSource: "razorpay_payment_link_api",
+                    baseUrl,
+                    razorpayHandle,
+                  });
+                  session = confirmed.session;
+                }
+              }
             }
           }
 
-          // 3) Also check recent Razorpay payments matching amount + email/phone
-          if (!session.gatewayConfirmed) {
+          // 3) Check recent non-order-bound razorpay.me payments matching exact amount + currency + email/phone
+          if (
+            !session.gatewayConfirmed &&
+            (!orderId.startsWith("order_") || orderId.startsWith("order_rzp_"))
+          ) {
             const recentResp = await fetch(
               "https://api.razorpay.com/v1/payments?count=15",
               {
@@ -812,12 +1136,16 @@ export function registerRazorpayRoutes(app: express.Application) {
             const recentData = recentResp ? await recentResp.json().catch(() => ({})) : {};
             const custEmail = session.customer.email.trim().toLowerCase();
             const custDigits = normalizePhoneDigits(session.customer.phone);
-            const minCreatedSec = Math.floor((session.createdAtMs - 120000) / 1000);
+            const minCreatedSec = Math.floor((session.createdAtMs - 120_000) / 1000);
 
             const match = Array.isArray(recentData?.items)
               ? recentData.items.find((p: any) => {
                   if (p.status !== "captured") return false;
-                  if (Number(p.amount) !== session.amountInPaise) return false;
+                  if (p.order_id) return false;
+                  if (Number(p.amount) !== session!.amountInPaise) return false;
+                  if (String(p.currency || "").toUpperCase() !== session!.currency.toUpperCase()) {
+                    return false;
+                  }
                   if (Number(p.created_at) < minCreatedSec) return false;
                   const pEmail = String(p.email || "").trim().toLowerCase();
                   const pDigits = normalizePhoneDigits(String(p.contact || ""));
@@ -828,25 +1156,39 @@ export function registerRazorpayRoutes(app: express.Application) {
                 })
               : null;
 
-            if (match?.id) {
+            if (match?.id && !(await isPaymentBoundToDifferentOrder(String(match.id), orderId))) {
               const sig = crypto
                 .createHmac("sha256", keySecret)
                 .update(`${orderId}|${match.id}`)
                 .digest("hex");
-              await finalizeSessionAndDispatch(
-                session,
-                match.id,
-                sig,
-                "razorpay_me_gateway_api"
-              );
+              const confirmed = await confirmGatewayPaymentTransactional({
+                razorpayOrderId: orderId,
+                paymentId: String(match.id),
+                signature: sig,
+                verificationSource: "razorpay_me_gateway_api",
+                baseUrl,
+                razorpayHandle,
+              });
+              session = confirmed.session;
             }
           }
         }
       }
 
+      let dispatchResult = session.dispatchResult;
+      if (session.gatewayConfirmed && !dispatchResult) {
+        dispatchResult =
+          (await processOutboxJobForOrder(session.localOrderId, baseUrl)) || undefined;
+      }
+
+      // Opportunistically process any crashed/pending outbox dispatch jobs
+      void sweepDueOutboxJobs(3);
+
       return res.json({
         exists: true,
         gatewayConfirmed: session.gatewayConfirmed,
+        verificationStatus: session.verificationStatus,
+        submittedReference: session.submittedReference,
         orderId: session.orderId,
         localOrderId: session.localOrderId,
         billNumber: session.billNumber,
@@ -855,11 +1197,18 @@ export function registerRazorpayRoutes(app: express.Application) {
         razorpaySignature: session.razorpaySignature,
         verificationSource: session.verificationSource,
         confirmedAt: session.confirmedAt,
-        pdfUrl: session.dispatchResult?.pdfUrl,
-        pdfFilename: session.dispatchResult?.pdfFilename,
-        dispatchStatus: session.dispatchResult,
+        pdfUrl: dispatchResult?.pdfUrl,
+        pdfFilename: dispatchResult?.pdfFilename,
+        dispatchStatus: dispatchResult,
       });
     } catch (err: any) {
+      if (err instanceof InsufficientStockError || err instanceof PaymentConflictError) {
+        return res.status(err.statusCode).json({
+          exists: true,
+          gatewayConfirmed: false,
+          error: err.message,
+        });
+      }
       return res.status(500).json({
         exists: false,
         gatewayConfirmed: false,
@@ -870,25 +1219,54 @@ export function registerRazorpayRoutes(app: express.Application) {
 
   /**
    * Razorpay Official Webhook Receiver (payment.captured / order.paid / payment_link.paid)
+   * Strictly verifies HMAC-SHA256 over raw request bytes AND persists atomically via PostgreSQL.
    */
   app.post("/api/payments/razorpay/webhook", async (req, res) => {
     try {
-      const signature = String(req.headers["x-razorpay-signature"] || "");
-      const { webhookSecret } = getRazorpayCredentials();
-
-      if (webhookSecret && signature) {
-        const expected = crypto
-          .createHmac("sha256", webhookSecret)
-          .update(JSON.stringify(req.body || {}))
-          .digest("hex");
-        const expBuf = Buffer.from(expected, "utf8");
-        const actBuf = Buffer.from(signature, "utf8");
-        if (expBuf.length !== actBuf.length || !crypto.timingSafeEqual(expBuf, actBuf)) {
-          return res.status(400).json({ received: false, error: "Invalid webhook signature." });
-        }
+      if (!isPostgresConfigured()) {
+        return res.status(503).json({
+          received: false,
+          error: "PostgreSQL database is not configured.",
+        });
       }
 
-      const event = req.body?.event;
+      const signature = String(req.headers["x-razorpay-signature"] || "").trim();
+      const { webhookSecret } = getRazorpayCredentials();
+
+      if (!webhookSecret) {
+        return res.status(401).json({
+          received: false,
+          error: "Razorpay webhook secret is not configured.",
+        });
+      }
+
+      if (!signature) {
+        return res.status(400).json({
+          received: false,
+          error: "Missing x-razorpay-signature header.",
+        });
+      }
+
+      const rawBody = (req as express.Request & { rawBody?: Buffer }).rawBody;
+      if (!Buffer.isBuffer(rawBody) || rawBody.byteLength === 0) {
+        return res.status(400).json({
+          received: false,
+          error: "Raw request body is required for webhook signature verification.",
+        });
+      }
+
+      const expected = crypto
+        .createHmac("sha256", webhookSecret)
+        .update(rawBody)
+        .digest("hex");
+
+      const expBuf = Buffer.from(expected, "utf8");
+      const actBuf = Buffer.from(signature, "utf8");
+      if (expBuf.length !== actBuf.length || !crypto.timingSafeEqual(expBuf, actBuf)) {
+        return res.status(400).json({ received: false, error: "Invalid webhook signature." });
+      }
+
+      const event = String(req.body?.event || "");
       const paymentEntity = req.body?.payload?.payment?.entity;
       const paymentLinkEntity = req.body?.payload?.payment_link?.entity;
 
@@ -898,6 +1276,10 @@ export function registerRazorpayRoutes(app: express.Application) {
           event === "payment_link.paid") &&
         paymentEntity?.id
       ) {
+        if (paymentEntity.status !== "captured") {
+          return res.json({ received: true, ignored: true, reason: "payment_not_captured" });
+        }
+
         const payId = String(paymentEntity.id);
         const rzpOrderId = paymentEntity.order_id
           ? String(paymentEntity.order_id)
@@ -906,63 +1288,109 @@ export function registerRazorpayRoutes(app: express.Application) {
         const pEmail = String(paymentEntity.email || "").trim().toLowerCase();
         const pDigits = normalizePhoneDigits(String(paymentEntity.contact || ""));
         const pAmount = Number(paymentEntity.amount || 0);
+        const pCurrency = String(paymentEntity.currency || "INR").toUpperCase();
         const noteBill =
           paymentEntity.notes?.billNumber || paymentLinkEntity?.notes?.billNumber
             ? String(paymentEntity.notes?.billNumber || paymentLinkEntity?.notes?.billNumber)
             : undefined;
 
-        let targetSession: PendingGatewaySession | undefined = rzpOrderId
-          ? pendingSessions.get(rzpOrderId)
-          : undefined;
-
-        if (!targetSession) {
-          for (const sess of pendingSessions.values()) {
-            if (sess.gatewayConfirmed) continue;
-            if (plId && sess.paymentLinkId === plId) {
-              targetSession = sess;
-              break;
-            }
-            if (noteBill && sess.billNumber === noteBill) {
-              targetSession = sess;
-              break;
-            }
-            const sEmail = sess.customer.email.trim().toLowerCase();
-            const sDigits = normalizePhoneDigits(sess.customer.phone);
-            if (
-              sess.amountInPaise === pAmount &&
-              ((sEmail && sEmail === pEmail) || (sDigits && sDigits === pDigits))
-            ) {
-              targetSession = sess;
-              break;
-            }
-          }
-        }
+        const targetSession = await findSessionForWebhook({
+          rzpOrderId,
+          paymentLinkId: plId,
+          billNumber: noteBill,
+          amountInPaise: pAmount,
+          email: pEmail,
+          phoneDigits: pDigits,
+        });
 
         if (targetSession) {
-          await finalizeSessionAndDispatch(
-            targetSession,
-            payId,
-            signature || undefined,
-            "razorpay_webhook"
-          );
+          if (
+            pAmount !== targetSession.amountInPaise ||
+            pCurrency !== targetSession.currency.toUpperCase()
+          ) {
+            return res.status(400).json({
+              received: false,
+              error: "Webhook payment amount or currency does not match checkout session.",
+            });
+          }
+
+          const baseUrl = targetSession.baseUrl || getPublicBaseUrl(req);
+          const result = await confirmGatewayPaymentTransactional({
+            razorpayOrderId: targetSession.orderId,
+            paymentId: payId,
+            signature,
+            verificationSource: "razorpay_webhook",
+            baseUrl,
+            razorpayHandle: getRazorpayHandle(
+              targetSession.razorpayMeUrl || getRazorpayMeUrl()
+            ),
+          });
+
+          if (!result.alreadyConfirmed || !result.dispatchResult) {
+            await processOutboxJobForOrder(result.session.localOrderId, baseUrl);
+          }
+
+          return res.json({ received: true, duplicate: result.alreadyConfirmed });
+        } else {
+          const baseUrl = getPublicBaseUrl(req);
+          const reconciliation = await reconcileOrphanWebhookPaymentTransactional({
+            paymentId: payId,
+            razorpayOrderId: rzpOrderId,
+            paymentLinkId: plId,
+            eventType: event,
+            amountInPaise: pAmount,
+            currency: pCurrency,
+            customerEmail: pEmail || undefined,
+            customerPhone: pDigits || undefined,
+            signature,
+            rawPayload: req.body,
+            confirmedAt: new Date().toISOString(),
+            baseUrl,
+            razorpayHandle: getRazorpayHandle(getRazorpayMeUrl()),
+          });
+
+          if (reconciliation.reconciled && reconciliation.orderId && !reconciliation.duplicate) {
+            await processOutboxJobForOrder(reconciliation.orderId, baseUrl);
+          }
+
+          return res.json({
+            received: true,
+            reconciled: reconciliation.reconciled,
+            duplicate: Boolean(reconciliation.duplicate),
+            pendingAdminReconciliation: Boolean(reconciliation.pendingAdminReconciliation),
+          });
         }
       }
 
       return res.json({ received: true });
     } catch (err: any) {
+      if (err instanceof PaymentConflictError) {
+        return res.json({ received: true, duplicate: true, conflict: err.message });
+      }
+      if (err instanceof InsufficientStockError) {
+        return res.status(409).json({ received: false, error: err.message });
+      }
       console.error("Razorpay webhook processing error:", err);
       return res.status(500).json({ received: false, error: err?.message });
     }
   });
 
   /**
-   * Strict Razorpay Gateway Verification:
-   * - For live_sdk: checks HMAC signature AND confirms payment status === 'captured' via Razorpay REST API.
-   * - For upi_intent (when MERCHANT_UPI_VPA is set without Razorpay keys): confirms UPI UTR / pay_... reference.
-   * - For razorpay_me: requires webhook confirmation OR a valid Razorpay Payment ID (pay_...) verified against Razorpay API if keys are configured.
+   * Strict Payment Verification Endpoint:
+   * - live_sdk: checks HMAC signature AND confirms amount/currency/order/captured via Razorpay REST API.
+   * - razorpay_me: requires webhook confirmation OR Razorpay API verification with valid Payment ID (pay_...).
+   * - upi_intent: unless confirmed via Razorpay webhook/API, records UTR/reference as PENDING VERIFICATION (never marks paid!).
    */
   app.post("/api/payments/razorpay/verify", async (req, res) => {
     try {
+      if (!isPostgresConfigured()) {
+        return res.status(503).json({
+          verified: false,
+          gatewayConfirmed: false,
+          error: "PostgreSQL database is not configured.",
+        });
+      }
+
       const {
         mode = "razorpay_me",
         razorpay_order_id,
@@ -983,36 +1411,57 @@ export function registerRazorpayRoutes(app: express.Application) {
           .json({ verified: false, gatewayConfirmed: false, error: "Missing razorpay_order_id." });
       }
 
+      const orderId = String(razorpay_order_id).trim();
       const { keyId, keySecret, configured } = getRazorpayCredentials();
       const razorpayMeUrl = getRazorpayMeUrl();
-      const session = pendingSessions.get(razorpay_order_id);
-      if (session) {
-        session.baseUrl = getPublicBaseUrl(req);
+      const session = await getSessionFromPg(orderId);
+      if (!session) {
+        return res.status(404).json({
+          verified: false,
+          gatewayConfirmed: false,
+          error: "Payment session not found. Please restart checkout.",
+        });
       }
 
-      // If webhook or polling already confirmed it at the Razorpay Gateway, return immediately!
-      if (session?.gatewayConfirmed && session.razorpayPaymentId) {
+      const baseUrl = getPublicBaseUrl(req);
+      const razorpayHandle = getRazorpayHandle(session.razorpayMeUrl || razorpayMeUrl);
+
+      // 1. Idempotent return if webhook or polling already verified this payment
+      if (session.gatewayConfirmed && session.razorpayPaymentId) {
+        const dispatchResult =
+          session.dispatchResult ||
+          (await processOutboxJobForOrder(session.localOrderId, baseUrl)) ||
+          undefined;
+
         return res.json({
           verified: true,
           gatewayConfirmed: true,
+          verificationStatus: "verified",
           verificationSource: session.verificationSource || "razorpay_webhook",
           mode,
           paymentChannel,
           razorpayMeUrl: session.paymentLinkUrl || razorpayMeUrl,
           localOrderId: session.localOrderId,
           billNumber: session.billNumber,
-          razorpay_order_id,
+          razorpay_order_id: orderId,
           razorpay_payment_id: session.razorpayPaymentId,
           razorpay_signature: session.razorpaySignature,
           verifiedAt: session.confirmedAt,
-          pdfUrl: session.dispatchResult?.pdfUrl,
-          pdfFilename: session.dispatchResult?.pdfFilename,
-          dispatchStatus: session.dispatchResult,
+          pdfUrl: dispatchResult?.pdfUrl,
+          pdfFilename: dispatchResult?.pdfFilename,
+          dispatchStatus: dispatchResult,
         });
       }
 
-      // LIVE SDK VERIFICATION (HMAC-SHA256 + Razorpay API check)
-      if (mode === "live_sdk" && configured && keyId && keySecret) {
+      // 2. LIVE SDK VERIFICATION (HMAC-SHA256 + Razorpay REST API amount/currency/order/capture check)
+      if (mode === "live_sdk") {
+        if (!configured || !keyId || !keySecret) {
+          return res.status(401).json({
+            verified: false,
+            gatewayConfirmed: false,
+            error: "Razorpay API credentials are not configured on the server.",
+          });
+        }
         if (!razorpay_payment_id || !razorpay_signature) {
           return res.status(400).json({
             verified: false,
@@ -1021,10 +1470,13 @@ export function registerRazorpayRoutes(app: express.Application) {
           });
         }
 
+        const paymentId = razorpay_payment_id.trim();
+        const signature = razorpay_signature.trim();
+
         const isValid = verifyRazorpayHmacSignature(
-          razorpay_order_id,
-          razorpay_payment_id,
-          razorpay_signature,
+          orderId,
+          paymentId,
+          signature,
           keySecret
         );
 
@@ -1037,8 +1489,11 @@ export function registerRazorpayRoutes(app: express.Application) {
         }
 
         const apiCheck = await verifyOrCapturePaymentWithRazorpayApi({
-          paymentId: razorpay_payment_id,
-          expectedAmountInPaise: session?.amountInPaise,
+          paymentId,
+          expectedOrderId: orderId,
+          requireOrderMatch: true,
+          expectedAmountInPaise: session.amountInPaise,
+          expectedCurrency: session.currency,
           keyId,
           keySecret,
         });
@@ -1050,110 +1505,229 @@ export function registerRazorpayRoutes(app: express.Application) {
           });
         }
 
-        const confirmedAt = new Date().toISOString();
-        if (session) {
-          await finalizeSessionAndDispatch(
-            session,
-            razorpay_payment_id,
-            razorpay_signature,
-            "razorpay_gateway_sdk"
-          );
-        }
+        const confirmed = await confirmGatewayPaymentTransactional({
+          razorpayOrderId: orderId,
+          paymentId,
+          signature,
+          verificationSource: "razorpay_gateway_sdk",
+          baseUrl,
+          razorpayHandle,
+        });
+
+        const dispatchResult =
+          confirmed.dispatchResult ||
+          (await processOutboxJobForOrder(confirmed.session.localOrderId, baseUrl)) ||
+          undefined;
 
         return res.json({
           verified: true,
           gatewayConfirmed: true,
+          verificationStatus: "verified",
           verificationSource: "razorpay_gateway_sdk",
           mode: "live_sdk",
           paymentChannel,
-          razorpayMeUrl: session?.paymentLinkUrl || razorpayMeUrl,
-          localOrderId: session?.localOrderId,
-          billNumber: session?.billNumber,
-          razorpay_order_id,
-          razorpay_payment_id,
-          razorpay_signature,
-          verifiedAt: session?.confirmedAt || confirmedAt,
-          pdfUrl: session?.dispatchResult?.pdfUrl,
-          pdfFilename: session?.dispatchResult?.pdfFilename,
-          dispatchStatus: session?.dispatchResult,
+          razorpayMeUrl: confirmed.session.paymentLinkUrl || razorpayMeUrl,
+          localOrderId: confirmed.session.localOrderId,
+          billNumber: confirmed.session.billNumber,
+          razorpay_order_id: orderId,
+          razorpay_payment_id: paymentId,
+          razorpay_signature: signature,
+          verifiedAt: confirmed.session.confirmedAt,
+          pdfUrl: dispatchResult?.pdfUrl,
+          pdfFilename: dispatchResult?.pdfFilename,
+          dispatchStatus: dispatchResult,
         });
       }
 
+      // 3. MANUAL UPI UTR / RAZORPAY.ME CHECK
       const cleanPaymentId = razorpay_payment_id?.trim() || "";
-      const isUpiIntentAllowed =
-        mode === "upi_intent" && Boolean(getMerchantUpiVpa()) && isValidUpiUtrOrPaymentId(cleanPaymentId);
+      const isUpiIntentMode = mode === "upi_intent" && Boolean(getMerchantUpiVpa());
 
-      if (!isUpiIntentAllowed && !isValidRazorpayPaymentId(cleanPaymentId)) {
-        return res.status(400).json({
-          verified: false,
-          gatewayConfirmed: false,
-          error:
-            mode === "upi_intent"
-              ? "Please complete your exact-amount UPI payment and enter the 12-digit UPI UTR / Reference Number (or pay_... ID)."
-              : "Payment is not yet confirmed by Razorpay. Please complete your payment on Razorpay and enter your valid Razorpay Payment ID (e.g. pay_Q7xYz123AbCdEf) shown on the confirmation screen.",
-        });
-      }
-
-      let finalSig = razorpay_signature;
-      let verificationSource = isUpiIntentAllowed ? "upi_utr_reference" : "razorpay_payment_id";
-      if (configured && keyId && keySecret && isValidRazorpayPaymentId(cleanPaymentId)) {
-        const apiCheck = await verifyOrCapturePaymentWithRazorpayApi({
-          paymentId: cleanPaymentId,
-          expectedAmountInPaise: session?.amountInPaise,
-          keyId,
-          keySecret,
-        });
-        if (!apiCheck.ok) {
+      if (isUpiIntentMode) {
+        if (!isValidUpiUtrOrPaymentId(cleanPaymentId)) {
           return res.status(400).json({
             verified: false,
             gatewayConfirmed: false,
             error:
-              apiCheck.error ||
-              "Razorpay Gateway has not confirmed this payment ID as captured yet.",
+              "Please complete your exact-amount UPI payment and enter a valid 10-28 character UPI UTR / Reference Number.",
           });
         }
-        verificationSource = "razorpay_me_gateway_api";
-        finalSig = crypto
-          .createHmac("sha256", keySecret)
-          .update(`${razorpay_order_id}|${cleanPaymentId}`)
-          .digest("hex");
-      } else {
-        finalSig =
-          finalSig ||
-          crypto
-            .createHmac("sha256", SANDBOX_HMAC_KEY)
-            .update(`${razorpay_order_id}|${cleanPaymentId}`)
+
+        // If user entered a Razorpay pay_... ID AND API keys are configured, verify via Razorpay API
+        if (configured && keyId && keySecret && isValidRazorpayPaymentId(cleanPaymentId)) {
+          const minCreatedSec = Math.floor((session.createdAtMs - 120_000) / 1000);
+          const apiCheck = await verifyOrCapturePaymentWithRazorpayApi({
+            paymentId: cleanPaymentId,
+            expectedOrderId: orderId,
+            requireOrderMatch: false,
+            expectedAmountInPaise: session.amountInPaise,
+            expectedCurrency: session.currency,
+            minCreatedAtSec: minCreatedSec,
+            keyId,
+            keySecret,
+          });
+          if (!apiCheck.ok) {
+            return res.status(400).json({
+              verified: false,
+              gatewayConfirmed: false,
+              error: apiCheck.error || "Razorpay could not verify that payment ID.",
+            });
+          }
+
+          const verifiedSig = crypto
+            .createHmac("sha256", keySecret)
+            .update(`${orderId}|${cleanPaymentId}`)
             .digest("hex");
+
+          const confirmed = await confirmGatewayPaymentTransactional({
+            razorpayOrderId: orderId,
+            paymentId: cleanPaymentId,
+            signature: verifiedSig,
+            verificationSource: "razorpay_me_gateway_api",
+            baseUrl,
+            razorpayHandle,
+          });
+          const dispatchResult =
+            confirmed.dispatchResult ||
+            (await processOutboxJobForOrder(confirmed.session.localOrderId, baseUrl)) ||
+            undefined;
+
+          return res.json({
+            verified: true,
+            gatewayConfirmed: true,
+            verificationStatus: "verified",
+            verificationSource: "razorpay_me_gateway_api",
+            mode,
+            paymentChannel,
+            razorpayMeUrl: confirmed.session.paymentLinkUrl || razorpayMeUrl,
+            localOrderId: confirmed.session.localOrderId,
+            billNumber: confirmed.session.billNumber,
+            razorpay_order_id: orderId,
+            razorpay_payment_id: cleanPaymentId,
+            razorpay_signature: verifiedSig,
+            verifiedAt: confirmed.session.confirmedAt,
+            pdfUrl: dispatchResult?.pdfUrl,
+            pdfFilename: dispatchResult?.pdfFilename,
+            dispatchStatus: dispatchResult,
+          });
+        }
+
+        // Manual UPI UTR submitted: NEVER mark as paid/verified! Record as pending merchant verification.
+        const pool = await ensurePgSchema();
+        await pool.query(
+          `UPDATE payment_sessions
+           SET verification_status = 'pending_merchant_verification',
+               submitted_reference = $1,
+               verification_source = 'upi_utr_pending_verification',
+               base_url = COALESCE($2, base_url),
+               updated_at = NOW()
+           WHERE order_id = $3 AND gateway_confirmed = FALSE`,
+          [cleanPaymentId, baseUrl || null, orderId]
+        );
+
+        return res.json({
+          verified: false,
+          gatewayConfirmed: false,
+          pendingVerification: true,
+          verificationStatus: "pending_verification",
+          verificationSource: "upi_utr_pending_verification",
+          submittedReference: cleanPaymentId,
+          mode,
+          paymentChannel,
+          razorpayMeUrl: session.paymentLinkUrl || razorpayMeUrl,
+          localOrderId: session.localOrderId,
+          billNumber: session.billNumber,
+          razorpay_order_id: orderId,
+          message:
+            "UPI UTR reference recorded for merchant verification. Order will be marked Paid once verified.",
+        });
       }
 
-      const confirmedAt = new Date().toISOString();
-      if (session) {
-        await finalizeSessionAndDispatch(
-          session,
-          cleanPaymentId,
-          finalSig,
-          verificationSource
-        );
+      // 4. RAZORPAY.ME MODE: strictly requires valid Razorpay Payment ID verified via Razorpay API
+      if (!isValidRazorpayPaymentId(cleanPaymentId)) {
+        return res.status(400).json({
+          verified: false,
+          gatewayConfirmed: false,
+          error:
+            "Payment is not yet confirmed by Razorpay. Please complete your payment on Razorpay and enter your valid Razorpay Payment ID (e.g. pay_Q7xYz123AbCdEf) shown on the confirmation screen.",
+        });
       }
+
+      if (!configured || !keyId || !keySecret) {
+        return res.status(401).json({
+          verified: false,
+          gatewayConfirmed: false,
+          error:
+            "Cannot independently verify Razorpay Payment ID because RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET are not configured on the server.",
+        });
+      }
+
+      const minCreatedSec = Math.floor((session.createdAtMs - 120_000) / 1000);
+      const apiCheck = await verifyOrCapturePaymentWithRazorpayApi({
+        paymentId: cleanPaymentId,
+        expectedOrderId: orderId,
+        requireOrderMatch: false,
+        expectedAmountInPaise: session.amountInPaise,
+        expectedCurrency: session.currency,
+        minCreatedAtSec: minCreatedSec,
+        keyId,
+        keySecret,
+      });
+      if (!apiCheck.ok) {
+        return res.status(400).json({
+          verified: false,
+          gatewayConfirmed: false,
+          error:
+            apiCheck.error ||
+            "Razorpay Gateway has not confirmed this payment ID as captured yet.",
+        });
+      }
+
+      const finalSig = crypto
+        .createHmac("sha256", keySecret)
+        .update(`${orderId}|${cleanPaymentId}`)
+        .digest("hex");
+
+      const confirmed = await confirmGatewayPaymentTransactional({
+        razorpayOrderId: orderId,
+        paymentId: cleanPaymentId,
+        signature: finalSig,
+        verificationSource: "razorpay_me_gateway_api",
+        baseUrl,
+        razorpayHandle,
+      });
+
+      const dispatchResult =
+        confirmed.dispatchResult ||
+        (await processOutboxJobForOrder(confirmed.session.localOrderId, baseUrl)) ||
+        undefined;
 
       return res.json({
         verified: true,
         gatewayConfirmed: true,
-        verificationSource,
+        verificationStatus: "verified",
+        verificationSource: "razorpay_me_gateway_api",
         mode,
         paymentChannel,
-        razorpayMeUrl: session?.paymentLinkUrl || razorpayMeUrl,
-        localOrderId: session?.localOrderId,
-        billNumber: session?.billNumber,
-        razorpay_order_id,
+        razorpayMeUrl: confirmed.session.paymentLinkUrl || razorpayMeUrl,
+        localOrderId: confirmed.session.localOrderId,
+        billNumber: confirmed.session.billNumber,
+        razorpay_order_id: orderId,
         razorpay_payment_id: cleanPaymentId,
         razorpay_signature: finalSig,
-        verifiedAt: session?.confirmedAt || confirmedAt,
-        pdfUrl: session?.dispatchResult?.pdfUrl,
-        pdfFilename: session?.dispatchResult?.pdfFilename,
-        dispatchStatus: session?.dispatchResult,
+        verifiedAt: confirmed.session.confirmedAt,
+        pdfUrl: dispatchResult?.pdfUrl,
+        pdfFilename: dispatchResult?.pdfFilename,
+        dispatchStatus: dispatchResult,
       });
     } catch (err: any) {
+      if (err instanceof InsufficientStockError || err instanceof PaymentConflictError) {
+        return res.status(err.statusCode).json({
+          verified: false,
+          gatewayConfirmed: false,
+          error: err.message,
+        });
+      }
       console.error("Verify Razorpay payment error:", err);
       return res.status(500).json({
         verified: false,

@@ -44,7 +44,9 @@ export function generateOrderPDF(
   const cleanBrand = brandName.replace(/[^a-zA-Z0-9]+/g, "_") || "THREAD_DEN";
   const filename = `${cleanBrand}_Invoice_${billNumber}.pdf`;
 
-  const isCod = order.paymentChannel === "cod" || order.paymentStatus === "unpaid";
+  const isCod = order.paymentChannel === "cod";
+  const isPendingVerification = !isCod && order.paymentStatus !== "paid";
+  const isUnpaid = isCod || isPendingVerification;
   const deliveryFee = order.deliveryMethod === "delivery" ? 100 : 0;
   const subtotal = Math.max(0, Number(order.totalAmount || 0) - deliveryFee);
   const gstIncluded = Math.round(Number(order.totalAmount || 0) * 0.0476);
@@ -85,7 +87,7 @@ export function generateOrderPDF(
   doc.setFontSize(8.5);
   doc.text("OFFICIAL TAX INVOICE & PAYMENT RECEIPT", margin + 7, headerTop + 17.5);
 
-  if (isCod) {
+  if (isUnpaid) {
     doc.setTextColor(251, 191, 36);
   } else {
     doc.setTextColor(52, 211, 153);
@@ -95,6 +97,8 @@ export function generateOrderPDF(
   doc.text(
     isCod
       ? "CASH ON DELIVERY — PAYABLE AT DOORSTEP"
+      : isPendingVerification
+      ? "PAYMENT PENDING VERIFICATION — UNPAID"
       : "RAZORPAY GATEWAY CONFIRMED • PAID",
     margin + 7,
     headerTop + 26
@@ -189,7 +193,8 @@ export function generateOrderPDF(
   doc.setFont("helvetica", "bold");
   doc.setFontSize(9.5);
   doc.text(
-    order.paymentMethod || (isCod ? "Cash on Delivery (COD)" : "Razorpay Gateway"),
+    order.paymentMethod ||
+      (isCod ? "Cash on Delivery (COD)" : isPendingVerification ? "UPI Pending Verification" : "Razorpay Gateway"),
     rightCardX + 5,
     cardTop + 13,
     { maxWidth: colW - 10 }
@@ -199,7 +204,13 @@ export function generateOrderPDF(
   doc.setFont("helvetica", "normal");
   doc.setFontSize(8.2);
   doc.text(
-    `Payment Status: ${isCod ? "PAY ON DELIVERY (COD)" : "CONFIRMED & PAID"}`,
+    `Payment Status: ${
+      isCod
+        ? "PAY ON DELIVERY (COD)"
+        : isPendingVerification
+        ? "PENDING VERIFICATION (UNPAID)"
+        : "CONFIRMED & PAID"
+    }`,
     rightCardX + 5,
     cardTop + 19,
     { maxWidth: colW - 10 }
@@ -294,7 +305,7 @@ export function generateOrderPDF(
 
   // Left verification badge card
   const leftBoxW = contentW - summaryBoxW - 6;
-  if (isCod) {
+  if (isUnpaid) {
     doc.setFillColor(255, 251, 235);
     doc.setDrawColor(252, 211, 77);
   } else {
@@ -303,16 +314,20 @@ export function generateOrderPDF(
   }
   doc.roundedRect(margin, summaryY, leftBoxW, summaryBoxH, 2.5, 2.5, "FD");
 
-  doc.setTextColor(isCod ? 180 : 6, isCod ? 83 : 95, isCod ? 9 : 70);
+  doc.setTextColor(isUnpaid ? 180 : 6, isUnpaid ? 83 : 95, isUnpaid ? 9 : 70);
   doc.setFont("helvetica", "bold");
   doc.setFontSize(8.5);
   doc.text(
-    isCod ? "COD DISPATCH CONFIRMATION" : "RAZORPAY GATEWAY VERIFICATION",
+    isCod
+      ? "COD DISPATCH CONFIRMATION"
+      : isPendingVerification
+      ? "PENDING PAYMENT VERIFICATION"
+      : "RAZORPAY GATEWAY VERIFICATION",
     margin + 5,
     summaryY + 7.5
   );
 
-  doc.setTextColor(isCod ? 146 : 4, isCod ? 64 : 120, isCod ? 14 : 87);
+  doc.setTextColor(isUnpaid ? 146 : 4, isUnpaid ? 64 : 120, isUnpaid ? 14 : 87);
   doc.setFont("helvetica", "normal");
   doc.setFontSize(7.8);
   doc.text(
@@ -392,11 +407,11 @@ export function generateOrderPDF(
   doc.line(summaryBoxX + 4, summaryY + 24.5, summaryBoxX + summaryBoxW - 4, summaryY + 24.5);
 
   drawTotalRow(
-    isCod ? "TOTAL COD DUE" : "TOTAL PAID",
+    isCod ? "TOTAL COD DUE" : isPendingVerification ? "TOTAL DUE (UNVERIFIED)" : "TOTAL PAID",
     formatPdfCurrency(order.totalAmount, currencySymbol),
     32,
     true,
-    !isCod
+    !isUnpaid
   );
 
   // =========================================================================
