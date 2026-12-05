@@ -43,6 +43,7 @@ import { motion, AnimatePresence } from "motion/react";
 import { UserProfile, SavedAddress, BankDetails, Order, Product } from "../types";
 import AuthModal from "./AuthModal";
 import { downloadOrderPDF, generateOrderPDF } from "../utils/generateOrderPDF";
+import { getAuthHeaders } from "../dbClient";
 
 interface AccountModalProps {
   isOpen: boolean;
@@ -244,9 +245,13 @@ Thank you for shopping with Thread Den Streetwear!
       try {
         const resp = await fetch("/api/bills/pdf", {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          credentials: "include",
+          headers: {
+            "Content-Type": "application/json",
+            ...getAuthHeaders("customer"),
+          },
           body: JSON.stringify({
-            order,
+            orderId: order.id,
             currencySymbol,
             brandName,
             download: true,

@@ -180,6 +180,7 @@ export interface OrderDispatchStatus {
 export interface Order {
   id: string;
   userId?: string;
+  isGuest?: boolean;
   customerName: string;
   customerPhone: string;
   customerEmail?: string;

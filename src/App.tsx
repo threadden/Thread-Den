@@ -62,6 +62,8 @@ import {
   deleteProductDoc,
   saveUserProfile,
   saveOrderDoc,
+  saveGuestOrderDoc,
+  createCheckoutIdempotencyKey,
   updateOrderDoc,
   subscribeOrders,
   subscribeUsers,
@@ -899,18 +901,19 @@ export default function App() {
     setCart((prevCart) => prevCart.filter((item) => item.id !== id));
   };
 
-  // Order Submission & Cart Clearance
-  const handleOrderSubmitted = (
+  // Order Submission & Cart Clearance (waits strictly for PostgreSQL confirmation)
+  const handleOrderSubmitted = async (
     orderData: Omit<Order, "id" | "createdAt" | "status"> & {
       id?: string;
       createdAt?: string;
       status?: Order["status"];
-    }
-  ): Promise<void> => {
-    const orderId = orderData.id || `ORD-${Math.floor(100000 + Math.random() * 900000)}`;
-    const newOrder: Order = {
+    },
+    options?: { idempotencyKey?: string; guestToken?: string }
+  ): Promise<{ order: Order; guestOrderToken?: string }> => {
+    const draftId = orderData.id || `ORD-${Math.floor(100000 + Math.random() * 900000)}`;
+    const draftOrder: Order = {
       ...orderData,
-      id: orderId,
+      id: draftId,
       createdAt:
         orderData.createdAt ||
         new Date().toLocaleDateString("en-IN", {
@@ -923,27 +926,36 @@ export default function App() {
       status: orderData.status || "pending",
     };
 
-    setOrders((prev) => [newOrder, ...prev]);
-    // Persist order in PostgreSQL (also deducts product stock atomically in SQL transaction)
-    const persistPromise = saveOrderDoc(newOrder)
-      .then(() => undefined)
-      .catch((e: any) => {
-        console.error("Error persisting order to PostgreSQL:", e);
-        setNotifications((prev) => [
-          {
-            id: `notif_${Date.now()}`,
-            title: "⚠️ Order Sync Warning",
-            body: e?.message || `Could not save order #${orderId} to the database.`,
-            timestamp: new Date().toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit" }),
-          },
-          ...prev,
-        ]);
-      });
+    const isCustomerCheckout = Boolean(currentUser || hasCustomerToken());
 
-    // Optimistically update local product stock count
+    let persistedOrder: Order;
+    let mintedGuestToken: string | undefined = options?.guestToken;
+
+    if (isCustomerCheckout) {
+      persistedOrder = await saveOrderDoc(draftOrder, {
+        idempotencyKey: options?.idempotencyKey,
+      });
+    } else {
+      const guestResult = await saveGuestOrderDoc(draftOrder, {
+        idempotencyKey: options?.idempotencyKey || createCheckoutIdempotencyKey(),
+        guestToken: options?.guestToken,
+      });
+      persistedOrder = guestResult.order;
+      mintedGuestToken = guestResult.guestOrderToken || mintedGuestToken;
+    }
+
+    // Only keep orders in client App state for signed-in users or active admin
+    if (isCustomerCheckout || hasAdminToken()) {
+      setOrders((prev) => {
+        const filtered = prev.filter((o) => o.id !== persistedOrder.id);
+        return [persistedOrder, ...filtered];
+      });
+    }
+
+    // Update local product stock count strictly after PostgreSQL confirmation
     setProducts((prevProducts) => {
       return prevProducts.map((p) => {
-        const orderedQtyForProduct = orderData.items
+        const orderedQtyForProduct = persistedOrder.items
           .filter((item) => item.productId === p.id)
           .reduce((sum, item) => sum + item.quantity, 0);
         if (orderedQtyForProduct > 0) {
@@ -958,13 +970,12 @@ export default function App() {
       });
     });
 
-    // Clear cart upon successful reservation
+    // Clear cart ONLY after PostgreSQL confirms the order was persisted
     setCart([]);
 
-    const isCod = orderData.paymentChannel === "cod";
-    const isPendingVerification = !isCod && orderData.paymentStatus !== "paid";
+    const isCod = persistedOrder.paymentChannel === "cod";
+    const isPendingVerification = !isCod && persistedOrder.paymentStatus !== "paid";
 
-    // Push Notification alert for Order & Multi-channel Confirmation Dispatch
     setNotifications((prev) => [
       {
         id: `notif-${Date.now()}`,
@@ -973,12 +984,13 @@ export default function App() {
           : isPendingVerification
           ? "Order Recorded — Payment Pending Verification"
           : "Razorpay Payment Complete & Sample Bill Sent",
-        body: `Order #${orderId} (${currencySymbol}${orderData.totalAmount}) for ${orderData.customerName}. Sample bill ${orderData.billNumber || ""} sent to ${orderData.customerEmail || orderData.customerPhone}.`,
+        body: `Order #${persistedOrder.id} (${currencySymbol}${persistedOrder.totalAmount}) for ${persistedOrder.customerName}. Sample bill ${persistedOrder.billNumber || ""} sent to ${persistedOrder.customerEmail || persistedOrder.customerPhone}.`,
         timestamp: new Date().toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit" }),
       },
       ...prev,
     ]);
-    return persistPromise;
+
+    return { order: persistedOrder, guestOrderToken: mintedGuestToken };
   };
 
   // Record customer details into user profile in PostgreSQL when clicking Buy Now
@@ -1026,9 +1038,10 @@ export default function App() {
     });
   };
 
-  // Persist WhatsApp / SMS / Email / Bill dispatch results onto an order
+  // Persist WhatsApp / SMS / Email / Bill dispatch results onto an order (authenticated sessions only; guests persist via /api/notifications/order-dispatch)
   const handleUpdateOrderDispatch = (orderId: string, dispatchStatus: Order["dispatchStatus"]) => {
     if (!dispatchStatus) return;
+    if (!hasAdminToken() && !hasCustomerToken()) return;
     setOrders((prevOrders) =>
       prevOrders.map((o) => {
         if (o.id === orderId) {
@@ -1752,7 +1765,7 @@ export default function App() {
               ]);
             }}
             onUpdateUser={handleUpdateUser}
-            userOrders={currentUser ? orders.filter((o) => !o.userId || o.userId === currentUser.id) : []}
+            userOrders={currentUser ? orders.filter((o) => Boolean(o.userId) && o.userId === currentUser.id) : []}
             currencySymbol={currencySymbol}
             merchantWhatsApp={merchantWhatsApp}
             theme={theme}

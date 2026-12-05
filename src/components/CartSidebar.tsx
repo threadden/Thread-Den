@@ -43,7 +43,12 @@ import {
   generateOrderPDF,
   GeneratedOrderPdfResult,
 } from "../utils/generateOrderPDF";
-import { getAuthHeaders } from "../dbClient";
+import {
+  createCheckoutIdempotencyKey,
+  getAuthHeaders,
+  getGuestOrderHeaders,
+  setGuestOrderToken,
+} from "../dbClient";
 
 declare global {
   interface Window {
@@ -83,8 +88,9 @@ interface CartSidebarProps {
       razorpaySignature?: string;
       razorpayMeUrl?: string;
       userId?: string;
-    }
-  ) => Promise<void> | void;
+    },
+    options?: { idempotencyKey?: string; guestToken?: string }
+  ) => Promise<{ order: Order; guestOrderToken?: string } | void> | void;
   onUpdateOrderDispatch?: (orderId: string, dispatchStatus: OrderDispatchStatus) => void;
   onRecordCustomerDetails?: (details: RecordedCustomerDetails) => void;
   theme: "dark" | "light";
@@ -120,6 +126,7 @@ interface PendingGatewayOrderState {
   paymentLinkUrl?: string | null;
   upiIntentUrl?: string | null;
   upiQrDataUrl?: string | null;
+  guestOrderToken?: string;
 }
 
 const DEFAULT_RAZORPAY_ME_URL = "https://razorpay.me/@johnraj";
@@ -231,6 +238,10 @@ export default function CartSidebar({
   const [createdOrder, setCreatedOrder] = useState<Order | null>(null);
   const [copiedText, setCopiedText] = useState(false);
   const [isDownloading, setIsDownloading] = useState(false);
+  const [checkoutIdempotencyKey, setCheckoutIdempotencyKey] = useState<string>(() =>
+    createCheckoutIdempotencyKey()
+  );
+  const [activeGuestOrderToken, setActiveGuestOrderToken] = useState<string | null>(null);
 
   // Dispatch Notifications & Sample Bill State
   const [dispatchStatus, setDispatchStatus] = useState<OrderDispatchStatus | null>(null);
@@ -388,26 +399,22 @@ export default function CartSidebar({
       }
     }
 
-    if (!currentUser) {
-      if (onOpenAuthModal) {
-        onOpenAuthModal("signin");
-      } else if (onOpenAccountModal) {
-        onOpenAccountModal();
-      }
+    const phoneDigits = customerPhone.replace(/[^0-9]/g, "");
+    if (!customerName.trim() || phoneDigits.length < 7) {
+      setCheckoutError("Please enter your full name and valid phone/WhatsApp number.");
       return;
     }
-
-    if (!customerName.trim() || !customerPhone.trim()) {
-      setCheckoutError("Please enter your full name and phone/WhatsApp number.");
-      return;
-    }
-    if (!customerEmail.trim() || !customerEmail.includes("@")) {
+    if (!customerEmail.trim() || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(customerEmail.trim())) {
       setCheckoutError("Please enter a valid email ID so we can send your generated sample bill.");
       return;
     }
     if (deliveryMethod === "delivery" && !customerAddress.trim()) {
       setCheckoutError("Please enter your delivery address.");
       return;
+    }
+
+    if (!checkoutIdempotencyKey) {
+      setCheckoutIdempotencyKey(createCheckoutIdempotencyKey());
     }
 
     const recordedDetails: RecordedCustomerDetails = {
@@ -432,7 +439,8 @@ export default function CartSidebar({
   const dispatchOrderNotifications = async (
     completedOrder: Order,
     preGeneratedPdf?: GeneratedOrderPdfResult,
-    forceResend = false
+    forceResend = false,
+    guestOrderTokenOverride?: string
   ) => {
     setIsDispatching(true);
     try {
@@ -450,6 +458,10 @@ export default function CartSidebar({
         credentials: "include",
         headers: {
           ...getAuthHeaders("customer"),
+          ...getGuestOrderHeaders(
+            completedOrder.id,
+            guestOrderTokenOverride || activeGuestOrderToken
+          ),
           "Content-Type": "application/json",
         },
         body: JSON.stringify({
@@ -501,6 +513,7 @@ export default function CartSidebar({
         credentials: "include",
         headers: {
           ...getAuthHeaders("customer"),
+          ...getGuestOrderHeaders(createdOrder.id, activeGuestOrderToken),
           "Content-Type": "application/json",
         },
         body: JSON.stringify({
@@ -555,8 +568,8 @@ export default function CartSidebar({
     }
   };
 
-  // Finalize Order & Trigger PDF Generation + WhatsApp/Email Dispatch (or apply already-dispatched result from Razorpay Gateway verification)
-  const finalizeCompletedOrder = (params: {
+  // Finalize Order strictly AFTER PostgreSQL confirms persistence, then trigger PDF & notifications
+  const finalizeCompletedOrder = async (params: {
     orderIdOverride?: string;
     paymentChannel: "cod" | "upi" | "card";
     paymentMethodLabel: string;
@@ -570,10 +583,8 @@ export default function CartSidebar({
     razorpayMeUrl?: string;
     gatewayConfirmedAt?: string;
     preDispatchedStatus?: OrderDispatchStatus;
+    guestOrderToken?: string;
   }) => {
-    playPaymentTone(659.25, 0.14);
-    setTimeout(() => playPaymentTone(880.0, 0.3), 100);
-
     const orderItems = cart.map((item) => ({
       productId: item.product.id,
       productName: item.product.name,
@@ -594,9 +605,10 @@ export default function CartSidebar({
       second: "2-digit",
     });
 
-    const completedOrder: Order = {
+    const draftOrder: Order = {
       id: orderId,
       userId: currentUser?.id,
+      isGuest: !currentUser,
       customerName: customerName.trim(),
       customerPhone: customerPhone.trim(),
       customerEmail: customerEmail.trim(),
@@ -621,32 +633,75 @@ export default function CartSidebar({
       dispatchStatus: params.preDispatchedStatus,
     };
 
-    // Generate professional invoice PDF via jsPDF immediately on order submission
-    // so the payload is ready for download & WhatsApp/Email dispatch
-    const generatedPdf = generateOrderPDF(completedOrder, {
-      brandName,
-      currencySymbol,
-    });
-    completedOrder.pdfFilename = completedOrder.pdfFilename || generatedPdf.filename;
-    setGeneratedOrderPdf(generatedPdf);
+    const guestTokenForSession =
+      params.guestOrderToken || pendingGatewayOrder?.guestOrderToken || undefined;
 
-    const submitPromise = Promise.resolve(onSubmitOrder(completedOrder));
-    setCreatedOrder(completedOrder);
-    setPendingGatewayOrder(null);
-    setIsPaying(false);
-    setIsAtPaymentPortal(false);
+    try {
+      const submitResult = await Promise.resolve(
+        onSubmitOrder(draftOrder, {
+          idempotencyKey: checkoutIdempotencyKey,
+          guestToken: guestTokenForSession,
+        })
+      );
 
-    if (params.preDispatchedStatus) {
-      setDispatchStatus(params.preDispatchedStatus);
-      setIsDispatching(false);
-      if (onUpdateOrderDispatch) {
-        onUpdateOrderDispatch(completedOrder.id, params.preDispatchedStatus);
+      const persistedOrder: Order =
+        submitResult && typeof submitResult === "object" && "order" in submitResult
+          ? submitResult.order
+          : draftOrder;
+      const effectiveGuestToken =
+        (submitResult && typeof submitResult === "object" && "guestOrderToken" in submitResult
+          ? submitResult.guestOrderToken
+          : undefined) || guestTokenForSession;
+
+      if (effectiveGuestToken) {
+        setGuestOrderToken(persistedOrder.id, effectiveGuestToken);
+        setActiveGuestOrderToken(effectiveGuestToken);
       }
-    } else {
-      setIsDispatching(true);
-      void submitPromise.finally(() => {
-        void dispatchOrderNotifications(completedOrder, generatedPdf);
+
+      playPaymentTone(659.25, 0.14);
+      setTimeout(() => playPaymentTone(880.0, 0.3), 100);
+
+      const generatedPdf = generateOrderPDF(persistedOrder, {
+        brandName,
+        currencySymbol,
       });
+      const confirmedWithPdf: Order = {
+        ...persistedOrder,
+        pdfFilename: persistedOrder.pdfFilename || generatedPdf.filename,
+      };
+      setGeneratedOrderPdf(generatedPdf);
+
+      setCreatedOrder(confirmedWithPdf);
+      setPendingGatewayOrder(null);
+      setIsPaying(false);
+      setPayProgress(100);
+      setIsAtPaymentPortal(false);
+      setCheckoutIdempotencyKey(createCheckoutIdempotencyKey());
+
+      if (params.preDispatchedStatus) {
+        setDispatchStatus(params.preDispatchedStatus);
+        setIsDispatching(false);
+        if (onUpdateOrderDispatch) {
+          onUpdateOrderDispatch(confirmedWithPdf.id, params.preDispatchedStatus);
+        }
+      } else {
+        setIsDispatching(true);
+        void dispatchOrderNotifications(
+          confirmedWithPdf,
+          generatedPdf,
+          false,
+          effectiveGuestToken
+        );
+      }
+    } catch (persistErr: any) {
+      console.error("Order persistence failed; retaining cart for retry:", persistErr);
+      setIsPaying(false);
+      setPayProgress(0);
+      setPayStatusText("");
+      setPaymentError(
+        persistErr?.message ||
+          "Could not save your order to the database. Your cart was kept intact — please retry."
+      );
     }
   };
 
@@ -667,7 +722,10 @@ export default function CartSidebar({
       const createResp = await fetch("/api/payments/razorpay/create-order", {
         method: "POST",
         credentials: "include",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          ...getAuthHeaders("customer"),
+          "Content-Type": "application/json",
+        },
         body: JSON.stringify({
           amount: totalAmount,
           currency: "INR",
@@ -690,6 +748,10 @@ export default function CartSidebar({
       if (!createResp.ok || !orderData?.orderId) {
         throw new Error(orderData?.error || "Failed to initialize Razorpay gateway order.");
       }
+      if (orderData.guestOrderToken) {
+        setGuestOrderToken(orderData.orderId, orderData.guestOrderToken);
+        setActiveGuestOrderToken(orderData.guestOrderToken);
+      }
       const nextSession: PendingGatewayOrderState = {
         orderId: orderData.orderId,
         localOrderId: orderData.localOrderId || `ORD-${Math.floor(100000 + Math.random() * 900000)}`,
@@ -703,6 +765,7 @@ export default function CartSidebar({
         paymentLinkUrl: orderData.paymentLinkUrl || null,
         upiIntentUrl: orderData.upiIntentUrl || null,
         upiQrDataUrl: orderData.upiQrDataUrl || null,
+        guestOrderToken: orderData.guestOrderToken || undefined,
       };
       setPendingGatewayOrder(nextSession);
       if (orderData.mode === "live_sdk") {
@@ -740,7 +803,16 @@ export default function CartSidebar({
       try {
         const resp = await fetch(
           `/api/payments/razorpay/gateway-status/${encodeURIComponent(pendingGatewayOrder.orderId)}`,
-          { credentials: "include" }
+          {
+            credentials: "include",
+            headers: {
+              ...getAuthHeaders("customer"),
+              ...getGuestOrderHeaders(
+                pendingGatewayOrder.orderId,
+                pendingGatewayOrder.guestOrderToken
+              ),
+            },
+          }
         );
         if (!resp.ok || cancelled) return;
         const data = await resp.json();
@@ -749,7 +821,7 @@ export default function CartSidebar({
             paymentChannel === "card"
               ? `Razorpay Card (${pendingGatewayOrder.razorpayHandle})`
               : `Razorpay UPI (${pendingGatewayOrder.razorpayHandle})`;
-          finalizeCompletedOrder({
+          await finalizeCompletedOrder({
             orderIdOverride: data.localOrderId || pendingGatewayOrder.localOrderId,
             paymentChannel,
             paymentMethodLabel: methodLabel,
@@ -763,6 +835,7 @@ export default function CartSidebar({
             razorpayMeUrl: pendingGatewayOrder.razorpayMeUrl,
             gatewayConfirmedAt: data.confirmedAt,
             preDispatchedStatus: data.dispatchStatus,
+            guestOrderToken: pendingGatewayOrder.guestOrderToken,
           });
         }
       } catch {
@@ -818,7 +891,16 @@ export default function CartSidebar({
     try {
       const resp = await fetch(
         `/api/payments/razorpay/gateway-status/${encodeURIComponent(pendingGatewayOrder.orderId)}`,
-        { credentials: "include" }
+        {
+          credentials: "include",
+          headers: {
+            ...getAuthHeaders("customer"),
+            ...getGuestOrderHeaders(
+              pendingGatewayOrder.orderId,
+              pendingGatewayOrder.guestOrderToken
+            ),
+          },
+        }
       );
       const data = await resp.json();
       if (resp.ok && data?.gatewayConfirmed && data?.razorpayPaymentId) {
@@ -826,7 +908,7 @@ export default function CartSidebar({
           paymentChannel === "card"
             ? `Razorpay Card (${pendingGatewayOrder.razorpayHandle})`
             : `Razorpay UPI (${pendingGatewayOrder.razorpayHandle})`;
-        finalizeCompletedOrder({
+        await finalizeCompletedOrder({
           orderIdOverride: data.localOrderId || pendingGatewayOrder.localOrderId,
           paymentChannel,
           paymentMethodLabel: methodLabel,
@@ -840,6 +922,7 @@ export default function CartSidebar({
           razorpayMeUrl: pendingGatewayOrder.razorpayMeUrl,
           gatewayConfirmedAt: data.confirmedAt,
           preDispatchedStatus: data.dispatchStatus,
+          guestOrderToken: pendingGatewayOrder.guestOrderToken,
         });
       } else {
         setPaymentError(
@@ -864,15 +947,17 @@ export default function CartSidebar({
 
     // OPTION 1: CASH ON DELIVERY (COD)
     if (paymentChannel === "cod") {
-      setIsPaying(true);
-      setPayProgress(45);
-      setPayStatusText("Recording COD booking & generating PDF invoice...");
-      playPaymentTone(523.25, 0.12);
+      try {
+        setIsPaying(true);
+        setPayProgress(45);
+        setPayStatusText("Recording COD booking & generating PDF invoice...");
+        playPaymentTone(523.25, 0.12);
 
-      setTimeout(() => {
-        setPayProgress(100);
-        setPayStatusText("COD confirmed! Sending PDF invoice to WhatsApp & Email...");
-        finalizeCompletedOrder({
+        await new Promise((resolve) => setTimeout(resolve, 350));
+        setPayProgress(85);
+        setPayStatusText("Saving order to PostgreSQL & queuing PDF invoice...");
+
+        await finalizeCompletedOrder({
           paymentChannel: "cod",
           paymentMethodLabel: "Cash on Delivery (COD)",
           paymentStatus: "unpaid",
@@ -880,7 +965,12 @@ export default function CartSidebar({
           transactionId: `COD-${Math.floor(10000000 + Math.random() * 90000000)}`,
           billNumber: defaultBillNumber,
         });
-      }, 650);
+      } catch (codErr: any) {
+        setIsPaying(false);
+        setPayProgress(0);
+        setPayStatusText("");
+        setPaymentError(codErr?.message || "Failed to place COD order. Please retry.");
+      }
       return;
     }
 
@@ -993,7 +1083,11 @@ export default function CartSidebar({
               const verifyResp = await fetch("/api/payments/razorpay/verify", {
                 method: "POST",
                 credentials: "include",
-                headers: { "Content-Type": "application/json" },
+                headers: {
+                  ...getAuthHeaders("customer"),
+                  ...getGuestOrderHeaders(session.orderId, session.guestOrderToken),
+                  "Content-Type": "application/json",
+                },
                 body: JSON.stringify({
                   mode: "live_sdk",
                   paymentChannel,
@@ -1009,8 +1103,8 @@ export default function CartSidebar({
                 );
               }
 
-              setPayProgress(100);
-              finalizeCompletedOrder({
+              setPayProgress(95);
+              await finalizeCompletedOrder({
                 orderIdOverride: verifyData.localOrderId || session.localOrderId,
                 paymentChannel,
                 paymentMethodLabel:
@@ -1025,6 +1119,7 @@ export default function CartSidebar({
                 razorpayMeUrl: session.paymentLinkUrl || session.razorpayMeUrl,
                 gatewayConfirmedAt: verifyData.verifiedAt,
                 preDispatchedStatus: verifyData.dispatchStatus,
+                guestOrderToken: session.guestOrderToken,
               });
             } catch (verifyErr: any) {
               setIsPaying(false);
@@ -1054,7 +1149,11 @@ export default function CartSidebar({
       const verifyResp = await fetch("/api/payments/razorpay/verify", {
         method: "POST",
         credentials: "include",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          ...getAuthHeaders("customer"),
+          ...getGuestOrderHeaders(session.orderId, session.guestOrderToken),
+          "Content-Type": "application/json",
+        },
         body: JSON.stringify({
           mode: isUpiIntentMode ? "upi_intent" : "razorpay_me",
           paymentChannel,
@@ -1064,9 +1163,9 @@ export default function CartSidebar({
       });
       const verifyData = await verifyResp.json();
       if (verifyResp.ok && verifyData?.pendingVerification) {
-        setPayProgress(100);
-        setPayStatusText("Reference submitted! Pending merchant payment verification...");
-        finalizeCompletedOrder({
+        setPayProgress(95);
+        setPayStatusText("Reference submitted! Saving order pending merchant verification...");
+        await finalizeCompletedOrder({
           orderIdOverride: verifyData.localOrderId || session.localOrderId,
           paymentChannel,
           paymentMethodLabel: isUpiIntentMode
@@ -1078,6 +1177,7 @@ export default function CartSidebar({
           billNumber: verifyData.billNumber || generatedBillNo,
           razorpayOrderId: verifyData.razorpay_order_id || session.orderId,
           razorpayMeUrl: verifyData.razorpayMeUrl || session.razorpayMeUrl,
+          guestOrderToken: session.guestOrderToken,
         });
         return;
       }
@@ -1089,8 +1189,8 @@ export default function CartSidebar({
         );
       }
 
-      setPayProgress(100);
-      setPayStatusText("Gateway confirmed! Sending PDF invoice to WhatsApp & Email...");
+      setPayProgress(95);
+      setPayStatusText("Gateway confirmed! Saving order & sending PDF invoice...");
 
       const methodLabel =
         paymentChannel === "card"
@@ -1099,7 +1199,7 @@ export default function CartSidebar({
           ? "UPI Direct Exact-Amount"
           : `Razorpay UPI (${session.razorpayHandle})`;
 
-      finalizeCompletedOrder({
+      await finalizeCompletedOrder({
         orderIdOverride: verifyData.localOrderId || session.localOrderId,
         paymentChannel,
         paymentMethodLabel: methodLabel,
@@ -1113,6 +1213,7 @@ export default function CartSidebar({
         razorpayMeUrl: verifyData.razorpayMeUrl || session.razorpayMeUrl,
         gatewayConfirmedAt: verifyData.verifiedAt,
         preDispatchedStatus: verifyData.dispatchStatus,
+        guestOrderToken: session.guestOrderToken,
       });
     } catch (err: any) {
       console.error("Payment execution error:", err);
@@ -1236,9 +1337,14 @@ export default function CartSidebar({
         const targetFilename = `${brandName.replace(/[^a-zA-Z0-9]+/g, "_")}_Invoice_${billNo}.pdf`;
         const resp = await fetch("/api/bills/pdf", {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          credentials: "include",
+          headers: {
+            ...getAuthHeaders("customer"),
+            ...getGuestOrderHeaders(createdOrder.id, activeGuestOrderToken),
+            "Content-Type": "application/json",
+          },
           body: JSON.stringify({
-            order: createdOrder,
+            orderId: createdOrder.id,
             currencySymbol,
             brandName,
             download: true,
@@ -2728,14 +2834,14 @@ export default function CartSidebar({
                   >
                     <div className="flex items-center justify-between">
                       <div className="flex items-center gap-2">
-                        <Lock className="w-4 h-4 text-emerald-400 shrink-0" />
+                        <UserCheck className="w-4 h-4 text-emerald-400 shrink-0" />
                         <span className="font-display font-bold text-xs uppercase tracking-wider text-emerald-400">
-                          Customer Account Required
+                          Guest Checkout • Optional Sign In
                         </span>
                       </div>
                     </div>
                     <p className="text-[11px] leading-relaxed opacity-90">
-                      Log in with your Phone Number or Email ID, or create an account so we can record your delivery details and send your PDF bill.
+                      Complete your purchase straight away as a guest, or sign in to save delivery addresses and track past orders in your account.
                     </p>
                     <div className="grid grid-cols-2 gap-2">
                       <button
@@ -2981,43 +3087,27 @@ export default function CartSidebar({
               </div>
             </div>
 
-            {!currentUser ? (
-              <button
-                type="button"
-                onClick={() => {
-                  if (onOpenAuthModal) onOpenAuthModal("signin");
-                  else if (onOpenAccountModal) onOpenAccountModal();
-                }}
-                className={`w-full py-4 font-display font-bold text-sm rounded-2xl flex items-center justify-center gap-2 shadow-lg transition-all cursor-pointer ${
-                  isDark
-                    ? "bg-emerald-500 hover:bg-emerald-400 text-zinc-950 font-black"
-                    : "bg-emerald-600 hover:bg-emerald-500 text-white"
-                }`}
-                id="submit-order-button"
-              >
-                <Lock className="w-4 h-4 shrink-0" />
-                <span>Login with Phone or Email to Buy Now</span>
-                <ArrowRight className="w-4 h-4 shrink-0" />
-              </button>
-            ) : (
-              <button
-                type="button"
-                onClick={() => {
-                  const btn = document.getElementById("hidden-submit-btn");
-                  if (btn) btn.click();
-                }}
-                className={`w-full py-4 font-display font-black text-sm rounded-2xl flex items-center justify-center gap-2 shadow-md transition-all active:scale-98 cursor-pointer ${
-                  isDark
-                    ? "bg-emerald-500 hover:bg-emerald-400 text-zinc-950"
-                    : "bg-zinc-950 hover:bg-zinc-800 text-white"
-                }`}
-                id="submit-order-button"
-              >
-                <ShoppingBag className="w-4 h-4 shrink-0" />
-                <span>Buy Now • Choose Payment (COD / UPI / Cards)</span>
-                <ArrowRight className="w-4 h-4 shrink-0" />
-              </button>
-            )}
+            <button
+              type="button"
+              onClick={() => {
+                const btn = document.getElementById("hidden-submit-btn");
+                if (btn) btn.click();
+              }}
+              className={`w-full py-4 font-display font-black text-sm rounded-2xl flex items-center justify-center gap-2 shadow-md transition-all active:scale-98 cursor-pointer ${
+                isDark
+                  ? "bg-emerald-500 hover:bg-emerald-400 text-zinc-950"
+                  : "bg-zinc-950 hover:bg-zinc-800 text-white"
+              }`}
+              id="submit-order-button"
+            >
+              <ShoppingBag className="w-4 h-4 shrink-0" />
+              <span>
+                {currentUser
+                  ? "Buy Now • Choose Payment (COD / UPI / Cards)"
+                  : "Buy Now as Guest • Choose Payment (COD / UPI / Cards)"}
+              </span>
+              <ArrowRight className="w-4 h-4 shrink-0" />
+            </button>
           </div>
         )}
       </div>

@@ -3,7 +3,16 @@ import express from "express";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { getSessionSecret, SessionSecretMissingError } from "./pgDb";
+import {
+  authorizeGuestOrderAccess,
+  ensurePgSchema,
+  extractGuestOrderToken,
+  getSessionSecret,
+  isPostgresConfigured,
+  passesCsrfCheck,
+  resolveAuthFromRequest,
+  SessionSecretMissingError,
+} from "./pgDb";
 
 export interface PdfOrderItem {
   productId: string;
@@ -770,28 +779,102 @@ export function registerBillPdfRoutes(app: express.Application) {
   });
 
   /**
-   * Generate & download/stream a fresh PDF invoice from an Order payload
+   * Generate & download/stream a fresh PDF invoice for an authorized order.
+   * Requires customer order ownership, admin authentication, or a valid bound guest order token.
    */
   app.post("/api/bills/pdf", async (req, res) => {
     try {
       const {
+        orderId: bodyOrderId,
         order,
         currencySymbol = "₹",
         brandName = "THREAD DEN",
         download = true,
-      } = req.body as {
+      } = (req.body || {}) as {
+        orderId?: string;
         order?: PdfOrderPayload;
         currencySymbol?: string;
         brandName?: string;
         download?: boolean;
       };
 
-      if (!order || !order.id) {
-        return res.status(400).json({ error: "Missing order payload to generate PDF bill." });
+      const targetOrderId = String(bodyOrderId || order?.id || "").trim();
+      if (!targetOrderId) {
+        return res.status(400).json({ error: "Missing order ID to generate PDF bill." });
       }
 
+      if (!isPostgresConfigured()) {
+        return res.status(503).json({
+          error: "PostgreSQL database is not configured.",
+        });
+      }
+
+      const { payload: auth, viaCookie } = resolveAuthFromRequest(req, "any");
+      if ((viaCookie || req.headers.origin) && !passesCsrfCheck(req)) {
+        return res.status(403).json({ error: "Invalid request origin." });
+      }
+
+      const pool = await ensurePgSchema();
+      const guestToken = !auth ? extractGuestOrderToken(req) : null;
+      let ordRow: any;
+
+      if (auth?.role === "admin") {
+        const ordRes = await pool.query("SELECT * FROM orders WHERE id = $1 LIMIT 1", [
+          targetOrderId,
+        ]);
+        if (ordRes.rows.length === 0) {
+          return res.status(404).json({ error: "Order not found." });
+        }
+        ordRow = ordRes.rows[0];
+      } else if (auth?.role === "customer") {
+        const ordRes = await pool.query("SELECT * FROM orders WHERE id = $1 LIMIT 1", [
+          targetOrderId,
+        ]);
+        if (ordRes.rows.length === 0) {
+          return res.status(404).json({ error: "Order not found." });
+        }
+        ordRow = ordRes.rows[0];
+        if (!ordRow.user_id || String(ordRow.user_id) !== auth.sub) {
+          return res.status(403).json({ error: "You do not have permission to access this invoice." });
+        }
+      } else if (guestToken) {
+        const guestAuth = await authorizeGuestOrderAccess(pool, targetOrderId, guestToken);
+        if (!guestAuth.ok) {
+          const denied = guestAuth as { ok: false; status: number; error: string };
+          return res.status(denied.status).json({ error: denied.error });
+        }
+        ordRow = guestAuth.orderRow;
+      } else {
+        return res.status(401).json({
+          error: "Customer authentication or valid guest order token is required.",
+        });
+      }
+
+      const canonicalOrder: PdfOrderPayload = {
+        id: String(ordRow.id),
+        customerName: String(ordRow.customer_name),
+        customerPhone: String(ordRow.customer_phone || ""),
+        customerEmail: ordRow.customer_email || undefined,
+        customerAddress: ordRow.customer_address || undefined,
+        deliveryMethod: ordRow.delivery_method === "pickup" ? "pickup" : "delivery",
+        items: Array.isArray(ordRow.items) ? ordRow.items : [],
+        totalAmount: Number(ordRow.total_amount ?? 0),
+        status: String(ordRow.status || "pending"),
+        createdAt: String(ordRow.created_at || new Date().toISOString()),
+        paymentMethod: ordRow.payment_method || undefined,
+        paymentChannel: ordRow.payment_channel || undefined,
+        paymentStatus: ordRow.payment_status || undefined,
+        transactionId: ordRow.transaction_id || undefined,
+        billNumber: ordRow.bill_number || undefined,
+        razorpayOrderId: ordRow.razorpay_order_id || undefined,
+        razorpayPaymentId: ordRow.razorpay_payment_id || undefined,
+        razorpaySignature: ordRow.razorpay_signature || undefined,
+        razorpayMeUrl: ordRow.razorpay_me_url || undefined,
+        gatewayConfirmedAt: ordRow.gateway_confirmed_at || undefined,
+      };
+
       const generated = await generateAndStorePdfBill({
-        order,
+        order: canonicalOrder,
         currencySymbol,
         brandName,
         baseUrl: getPublicBaseUrl(req),
@@ -802,8 +885,12 @@ export function registerBillPdfRoutes(app: express.Application) {
         "Content-Disposition",
         `${download ? "attachment" : "inline"}; filename="${generated.filename}"`
       );
+      res.setHeader("Cache-Control", "no-store");
       return res.send(generated.buffer);
     } catch (err: any) {
+      if (err instanceof SessionSecretMissingError) {
+        return res.status(500).json({ error: err.message });
+      }
       console.error("Generate PDF bill error:", err);
       return res.status(500).json({ error: err?.message || "Failed to generate PDF invoice." });
     }

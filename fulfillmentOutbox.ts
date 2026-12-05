@@ -1,12 +1,25 @@
 import crypto from "node:crypto";
 import type { PoolClient } from "pg";
-import { ensurePgSchema, isPostgresConfigured } from "./pgDb";
+import {
+  ensurePgSchema,
+  GUEST_ORDER_TOKEN_TTL_DAYS,
+  isPostgresConfigured,
+} from "./pgDb";
 import {
   dispatchOrderNotificationsToUser,
   type DispatchOrderPayload,
   type OrderDispatchResponse,
 } from "./notificationRoutes";
 import type { PdfOrderItem } from "./pdfInvoice";
+
+export class OrderValidationError extends Error {
+  statusCode: number;
+  constructor(message: string) {
+    super(message);
+    this.name = "OrderValidationError";
+    this.statusCode = 400;
+  }
+}
 
 export class InsufficientStockError extends Error {
   statusCode: number;
@@ -30,6 +43,7 @@ export interface PersistedPaymentSession {
   orderId: string;
   localOrderId: string;
   userId?: string;
+  guestTokenHash?: string;
   billNumber: string;
   amount: number;
   amountInPaise: number;
@@ -69,6 +83,7 @@ export function mapDbSessionRow(row: any): PersistedPaymentSession {
     orderId: String(row.order_id),
     localOrderId: String(row.local_order_id),
     userId: row.user_id || undefined,
+    guestTokenHash: row.guest_token_hash || undefined,
     billNumber: String(row.bill_number),
     amount: Number(row.amount ?? 0),
     amountInPaise: Number(row.amount_in_paise ?? 0),
@@ -107,6 +122,165 @@ export function mapDbSessionRow(row: any): PersistedPaymentSession {
       row.dispatch_result && typeof row.dispatch_result === "object"
         ? row.dispatch_result
         : undefined,
+  };
+}
+
+export interface CanonicalOrderItem extends PdfOrderItem {
+  brandId?: string;
+  brandName?: string;
+}
+
+export interface CanonicalOrderPricingResult {
+  items: CanonicalOrderItem[];
+  subtotal: number;
+  deliveryFee: number;
+  totalAmount: number;
+  totalAmountInPaise: number;
+}
+
+/**
+ * Validates order line items against PostgreSQL `products`, verifies product existence,
+ * availability, sizes, and stock, calculates canonical prices/totals strictly from database
+ * product pricing (never trusting client-supplied prices or totals), and optionally deducts
+ * inventory atomically in deterministic product-ID order.
+ */
+export async function validateAndPriceOrderItemsTx(
+  client: PoolClient,
+  rawItems: Array<{
+    productId?: unknown;
+    quantity?: unknown;
+    size?: unknown;
+    color?: unknown;
+  }>,
+  deliveryMethod: "pickup" | "delivery",
+  options?: { deductStock?: boolean }
+): Promise<CanonicalOrderPricingResult> {
+  if (!Array.isArray(rawItems) || rawItems.length === 0) {
+    throw new OrderValidationError("At least one order item is required.");
+  }
+  if (rawItems.length > 50) {
+    throw new OrderValidationError("Too many line items in a single order.");
+  }
+
+  const parsedInputs: Array<{
+    productId: string;
+    quantity: number;
+    size: string;
+    color: string;
+  }> = [];
+  const normalizedQuantities = new Map<string, number>();
+
+  for (const raw of rawItems) {
+    const productId = String(raw?.productId || "").trim();
+    const rawQty = Number(raw?.quantity);
+    if (!productId || !Number.isInteger(rawQty) || rawQty <= 0 || rawQty > 100) {
+      throw new OrderValidationError(
+        "Each order item must specify a valid productId and positive integer quantity (1–100)."
+      );
+    }
+    const size = String(raw?.size || "").trim();
+    const color = String(raw?.color || "").trim() || "Standard";
+    parsedInputs.push({ productId, quantity: rawQty, size, color });
+    normalizedQuantities.set(productId, (normalizedQuantities.get(productId) || 0) + rawQty);
+  }
+
+  const sortedProductIds = Array.from(normalizedQuantities.keys()).sort();
+  const lockedProducts = new Map<string, any>();
+
+  for (const productId of sortedProductIds) {
+    const totalQty = normalizedQuantities.get(productId)!;
+    const prodRes = await client.query(
+      `SELECT id, name, price, stock_count, is_available, sizes, brand_id, brand_name
+       FROM products
+       WHERE id = $1
+       FOR UPDATE`,
+      [productId]
+    );
+    if (prodRes.rows.length === 0) {
+      throw new InsufficientStockError(
+        `Product "${productId}" does not exist or is no longer available.`
+      );
+    }
+    const prod = prodRes.rows[0];
+    const availableStock = Number(prod.stock_count ?? 0);
+    if (!prod.is_available || availableStock < totalQty) {
+      throw new InsufficientStockError(
+        `Insufficient stock for "${prod.name}". Only ${availableStock} unit(s) remaining.`
+      );
+    }
+    const catalogPrice = Number(prod.price);
+    if (!Number.isFinite(catalogPrice) || catalogPrice <= 0) {
+      throw new OrderValidationError(
+        `Product "${prod.name}" does not have a valid catalog price.`
+      );
+    }
+    lockedProducts.set(productId, prod);
+  }
+
+  const canonicalItems: CanonicalOrderItem[] = [];
+  let subtotal = 0;
+
+  for (const item of parsedInputs) {
+    const prod = lockedProducts.get(item.productId)!;
+    const allowedSizes = Array.isArray(prod.sizes)
+      ? prod.sizes.map((s: unknown) => String(s).trim()).filter(Boolean)
+      : [];
+
+    let canonicalSize = item.size;
+    if (allowedSizes.length > 0) {
+      const matched = allowedSizes.find(
+        (s: string) => s.toLowerCase() === item.size.toLowerCase()
+      );
+      if (!matched) {
+        throw new OrderValidationError(
+          `Invalid size "${item.size || "none"}" for "${prod.name}". Available sizes: ${allowedSizes.join(", ")}.`
+        );
+      }
+      canonicalSize = matched;
+    } else if (!canonicalSize) {
+      canonicalSize = "Free Size";
+    }
+
+    const unitPrice = Math.round(Number(prod.price) * 100) / 100;
+    subtotal += unitPrice * item.quantity;
+
+    canonicalItems.push({
+      productId: String(prod.id),
+      productName: String(prod.name),
+      size: canonicalSize,
+      color: item.color,
+      price: unitPrice,
+      quantity: item.quantity,
+      ...(prod.brand_id ? { brandId: String(prod.brand_id) } : {}),
+      ...(prod.brand_name ? { brandName: String(prod.brand_name) } : {}),
+    });
+  }
+
+  subtotal = Math.round(subtotal * 100) / 100;
+  const deliveryFee = deliveryMethod === "delivery" ? 100 : 0;
+  const totalAmount = Math.round((subtotal + deliveryFee) * 100) / 100;
+  const totalAmountInPaise = Math.round(totalAmount * 100);
+
+  if (options?.deductStock) {
+    for (const productId of sortedProductIds) {
+      const totalQty = normalizedQuantities.get(productId)!;
+      await client.query(
+        `UPDATE products
+         SET stock_count = GREATEST(0, stock_count - $1),
+             is_available = (GREATEST(0, stock_count - $1) > 0),
+             updated_at = NOW()
+         WHERE id = $2`,
+        [totalQty, productId]
+      );
+    }
+  }
+
+  return {
+    items: canonicalItems,
+    subtotal,
+    deliveryFee,
+    totalAmount,
+    totalAmountInPaise,
   };
 }
 
@@ -341,6 +515,7 @@ export async function confirmGatewayPaymentTransactional(params: {
              razorpay_signature = COALESCE($4, razorpay_signature),
              gateway_confirmed_at = COALESCE(NULLIF(gateway_confirmed_at, ''), $5),
              transaction_id = $3,
+             is_guest = CASE WHEN user_id IS NULL THEN TRUE ELSE is_guest END,
              stock_deducted = CASE WHEN stock_deducted = FALSE THEN TRUE ELSE stock_deducted END,
              status = CASE WHEN status IN ('pending', 'processing') THEN 'completed' ELSE status END,
              updated_at = NOW()
@@ -408,21 +583,22 @@ export async function confirmGatewayPaymentTransactional(params: {
 
       await client.query(
         `INSERT INTO orders (
-          id, user_id, customer_name, customer_phone, customer_email,
+          id, user_id, is_guest, customer_name, customer_phone, customer_email,
           customer_address, delivery_method, items, total_amount, status, created_at,
           payment_method, payment_channel, payment_status, transaction_id,
           bill_number, razorpay_order_id, razorpay_payment_id, razorpay_signature,
           razorpay_me_url, gateway_confirmed_at, stock_deducted
         ) VALUES (
-          $1, $2, $3, $4, $5,
-          $6, $7, $8::jsonb, $9, $10, $11,
-          $12, $13, $14, $15,
-          $16, $17, $18, $19,
-          $20, $21, TRUE
+          $1, $2, $3, $4, $5, $6,
+          $7, $8, $9::jsonb, $10, $11, $12,
+          $13, $14, $15, $16,
+          $17, $18, $19, $20,
+          $21, $22, TRUE
         )`,
         [
           effectiveDispatchPayload.id,
           session.userId || null,
+          !session.userId,
           effectiveDispatchPayload.customerName,
           effectiveDispatchPayload.customerPhone,
           effectiveDispatchPayload.customerEmail || null,
@@ -442,6 +618,20 @@ export async function confirmGatewayPaymentTransactional(params: {
           params.signature || null,
           effectiveDispatchPayload.razorpayMeUrl || null,
           confirmedAt,
+        ]
+      );
+    }
+
+    if (!session.userId && session.guestTokenHash) {
+      await client.query(
+        `INSERT INTO guest_order_tokens (id, order_id, token_hash, expires_at)
+         VALUES ($1, $2, $3, NOW() + ($4 * INTERVAL '1 day'))
+         ON CONFLICT (order_id) DO NOTHING`,
+        [
+          `got_${effectiveOrderId}`,
+          effectiveOrderId,
+          session.guestTokenHash,
+          GUEST_ORDER_TOKEN_TTL_DAYS,
         ]
       );
     }

@@ -303,9 +303,14 @@ export default function OrderHistory({ orders, currencySymbol, theme }: OrderHis
                         {/* Customer Info */}
                         <td className="p-4">
                           <div className="space-y-0.5">
-                            <div className="font-bold text-zinc-900 flex items-center gap-1">
+                            <div className="font-bold text-zinc-900 flex items-center gap-1.5 flex-wrap">
                               <User className="w-3 h-3 text-zinc-400" />
-                              {order.customerName}
+                              <span>{order.customerName}</span>
+                              {(order.isGuest || !order.userId) && (
+                                <span className="px-1.5 py-0.5 rounded-full text-[9px] font-mono font-bold uppercase bg-zinc-100 text-zinc-600 border border-zinc-200">
+                                  Guest
+                                </span>
+                              )}
                             </div>
                             <div className="text-[11px] text-zinc-500 font-mono flex items-center gap-1">
                               <Phone className="w-3 h-3 text-zinc-400" />

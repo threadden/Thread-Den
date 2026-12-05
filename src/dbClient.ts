@@ -9,6 +9,40 @@ let adminAuthToken: string | null = null;
 let hasRestoredCustomerSession = false;
 let hasRestoredAdminSession = false;
 let pgConfiguredStatus: boolean | null = null;
+const guestOrderTokens = new Map<string, string>();
+
+export function setGuestOrderToken(orderOrSessionId: string, token: string): void {
+  const cleanId = String(orderOrSessionId || "").trim();
+  const cleanTok = String(token || "").trim();
+  if (cleanId && cleanTok) {
+    guestOrderTokens.set(cleanId, cleanTok);
+  }
+}
+
+export function getGuestOrderToken(orderOrSessionId?: string | null): string | undefined {
+  if (!orderOrSessionId) return undefined;
+  return guestOrderTokens.get(String(orderOrSessionId).trim());
+}
+
+export function getGuestOrderHeaders(
+  orderOrSessionId?: string | null,
+  explicitToken?: string | null
+): Record<string, string> {
+  const token = explicitToken?.trim() || getGuestOrderToken(orderOrSessionId);
+  return token ? { "X-Guest-Order-Token": token } : {};
+}
+
+export function createCheckoutIdempotencyKey(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return `idem_${crypto.randomUUID()}`;
+  }
+  const arr = new Uint8Array(16);
+  if (typeof crypto !== "undefined" && typeof crypto.getRandomValues === "function") {
+    crypto.getRandomValues(arr);
+  }
+  const hex = Array.from(arr, (b) => b.toString(16).padStart(2, "0")).join("");
+  return `idem_${Date.now().toString(36)}_${hex}`;
+}
 
 export function clearCustomerToken(): void {
   customerAuthToken = null;
@@ -493,15 +527,73 @@ export function subscribeProducts(onUpdate: (products: Product[]) => void): () =
 // ============================================================================
 // 5. ORDERS DATABASE
 // ============================================================================
-export async function saveOrderDoc(order: Order): Promise<Order | null> {
-  if (!hasAdminToken() && !hasCustomerToken()) return null;
+export async function saveOrderDoc(
+  order: Order,
+  options?: { idempotencyKey?: string }
+): Promise<Order> {
+  if (!hasAdminToken() && !hasCustomerToken()) {
+    throw new Error("Customer or administrator authentication is required.");
+  }
   const data = await apiFetch<{ order: Order; duplicate?: boolean }>("/api/db/orders", {
     method: "POST",
     tokenMode: "any",
-    body: JSON.stringify(order),
+    body: JSON.stringify({
+      ...order,
+      ...(options?.idempotencyKey ? { idempotencyKey: options.idempotencyKey } : {}),
+    }),
   });
   void notifyOrderListeners();
   void notifyProductListeners();
+  return data.order;
+}
+
+export async function saveGuestOrderDoc(
+  order: Order,
+  options: { idempotencyKey: string; guestToken?: string }
+): Promise<{ order: Order; guestOrderToken?: string }> {
+  const tokenToSend =
+    options.guestToken?.trim() ||
+    getGuestOrderToken(order.razorpayOrderId) ||
+    getGuestOrderToken(order.id);
+  const data = await apiFetch<{
+    order: Order;
+    guestOrderToken?: string;
+    duplicate?: boolean;
+  }>("/api/db/guest-orders", {
+    method: "POST",
+    tokenMode: "none",
+    headers: tokenToSend ? { "X-Guest-Order-Token": tokenToSend } : undefined,
+    body: JSON.stringify({
+      ...order,
+      idempotencyKey: options.idempotencyKey,
+    }),
+  });
+  const effectiveToken = data.guestOrderToken || tokenToSend;
+  if (effectiveToken && data.order?.id) {
+    setGuestOrderToken(data.order.id, effectiveToken);
+  }
+  void notifyProductListeners();
+  if (hasAdminToken()) {
+    void notifyOrderListeners();
+  }
+  return {
+    order: data.order,
+    guestOrderToken: effectiveToken,
+  };
+}
+
+export async function fetchGuestOrder(
+  orderId: string,
+  explicitToken?: string
+): Promise<Order> {
+  const data = await apiFetch<{ order: Order }>(
+    `/api/db/guest-orders/${encodeURIComponent(orderId)}`,
+    {
+      method: "GET",
+      tokenMode: "none",
+      headers: getGuestOrderHeaders(orderId, explicitToken),
+    }
+  );
   return data.order;
 }
 

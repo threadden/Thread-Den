@@ -2,9 +2,14 @@ import express, { Request, Response, NextFunction } from "express";
 import crypto from "node:crypto";
 import {
   ADMIN_COOKIE,
+  authorizeGuestOrderAccess,
   CUSTOMER_COOKIE,
   DatabaseNotConfiguredError,
   ensurePgSchema,
+  extractGuestOrderToken,
+  generateGuestOrderToken,
+  GUEST_ORDER_TOKEN_TTL_DAYS,
+  hashGuestOrderToken,
   hashPassword,
   isPostgresConfigured,
   isSessionSecretConfigured,
@@ -14,21 +19,26 @@ import {
   SessionSecretMissingError,
   signAuthToken,
   verifyAuthToken,
+  verifyGuestOrderTokenHash,
   verifyPassword,
   type AuthTokenPayload,
 } from "./pgDb";
 import {
-  deductStockForOrderItems,
-  enqueueOutboxDispatchTx,
   InsufficientStockError,
+  OrderValidationError,
+  PaymentConflictError,
   processOutboxJobForOrder,
   sweepDueOutboxJobs,
+  enqueueOutboxDispatchTx,
+  deductStockForOrderItems,
+  validateAndPriceOrderItemsTx,
 } from "./fulfillmentOutbox";
 import {
+  mapDbOrderRowToDispatchPayload,
   recoverUncertainDeliveriesForOrder,
   type DeliveryChannel,
 } from "./notificationRoutes";
-import { getPublicBaseUrl } from "./pdfInvoice";
+import { generateAndStorePdfBill, getPublicBaseUrl } from "./pdfInvoice";
 
 interface AuthedRequest extends Request {
   auth?: AuthTokenPayload;
@@ -136,6 +146,7 @@ function mapOrderRow(row: any) {
   return {
     id: String(row.id),
     userId: row.user_id || undefined,
+    isGuest: Boolean(row.is_guest || !row.user_id),
     customerName: String(row.customer_name),
     customerPhone: String(row.customer_phone),
     customerEmail: row.customer_email || undefined,
@@ -199,7 +210,11 @@ function handleDbError(res: Response, err: unknown, fallbackMessage: string) {
       error: err.message,
     });
   }
-  if (err instanceof InsufficientStockError) {
+  if (
+    err instanceof OrderValidationError ||
+    err instanceof InsufficientStockError ||
+    err instanceof PaymentConflictError
+  ) {
     return res.status(err.statusCode).json({
       error: err.message,
     });
@@ -953,6 +968,514 @@ export function registerDbRoutes(app: express.Express) {
   // --------------------------------------------------------------------------
   // 6. ORDERS (Strict Transaction + Stock Validation + Idempotent Duplicate Guard)
   // --------------------------------------------------------------------------
+  app.post("/api/db/guest-orders", async (req, res) => {
+    if (!isPostgresConfigured()) {
+      return res.status(503).json({
+        configured: false,
+        error: "PostgreSQL database is not configured yet.",
+      });
+    }
+    if (req.headers.origin && !passesCsrfCheck(req)) {
+      return res.status(403).json({ error: "Invalid request origin." });
+    }
+
+    const o = req.body || {};
+    const idempotencyKey =
+      typeof o.idempotencyKey === "string" ? o.idempotencyKey.trim() : "";
+    if (!idempotencyKey || idempotencyKey.length < 8 || idempotencyKey.length > 128) {
+      return res.status(400).json({
+        error: "A valid idempotencyKey (8–128 characters) is required for guest checkout.",
+      });
+    }
+
+    const customerName = String(o.customerName || "").trim();
+    const customerPhone = String(o.customerPhone || "").trim();
+    const customerEmail = String(o.customerEmail || "").trim();
+    const deliveryMethod: "pickup" | "delivery" =
+      o.deliveryMethod === "pickup" ? "pickup" : o.deliveryMethod === "delivery" ? "delivery" : "delivery";
+    if (o.deliveryMethod !== "pickup" && o.deliveryMethod !== "delivery") {
+      return res.status(400).json({ error: "Invalid deliveryMethod. Must be 'pickup' or 'delivery'." });
+    }
+    const customerAddress =
+      deliveryMethod === "delivery" ? String(o.customerAddress || "").trim() : undefined;
+
+    if (!customerName || customerName.length < 2) {
+      return res.status(400).json({ error: "Customer full name is required." });
+    }
+    if (normalizePhone(customerPhone).length < 7) {
+      return res.status(400).json({ error: "A valid customer phone number is required." });
+    }
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(customerEmail)) {
+      return res.status(400).json({ error: "A valid customer email address is required." });
+    }
+    if (deliveryMethod === "delivery" && !customerAddress) {
+      return res.status(400).json({ error: "Delivery address is required for home delivery." });
+    }
+    if (!Array.isArray(o.items) || o.items.length === 0) {
+      return res.status(400).json({ error: "At least one item is required to place an order." });
+    }
+    if (
+      o.paymentChannel !== "cod" &&
+      o.paymentChannel !== "upi" &&
+      o.paymentChannel !== "card"
+    ) {
+      return res.status(400).json({ error: "Invalid paymentChannel." });
+    }
+
+    const paymentChannel: "cod" | "upi" | "card" = o.paymentChannel;
+    const requestedPaymentStatus = o.paymentStatus === "paid" ? "paid" : "unpaid";
+    const razorpayOrderId = o.razorpayOrderId ? String(o.razorpayOrderId).trim() : null;
+    const razorpayPaymentId = o.razorpayPaymentId ? String(o.razorpayPaymentId).trim() : null;
+    const incomingGuestToken = extractGuestOrderToken(req);
+    const baseUrl = getPublicBaseUrl(req);
+
+    try {
+      const pool = await ensurePgSchema();
+      const client = await pool.connect();
+      let queuedCodDispatch = false;
+
+      try {
+        await client.query("BEGIN");
+
+        // 1. Idempotency check across idempotency_key, razorpay_order_id, razorpay_payment_id
+        const existingRes = await client.query(
+          `SELECT * FROM orders
+           WHERE idempotency_key = $1
+              OR ($2::text IS NOT NULL AND razorpay_order_id = $2)
+              OR ($3::text IS NOT NULL AND razorpay_payment_id = $3)
+           LIMIT 1
+           FOR UPDATE`,
+          [idempotencyKey, razorpayOrderId, razorpayPaymentId]
+        );
+
+        if (existingRes.rows.length > 0) {
+          let row = existingRes.rows[0];
+          if (row.user_id || !row.is_guest) {
+            await client.query("ROLLBACK");
+            return res.status(403).json({
+              error: "This order belongs to a registered customer account.",
+            });
+          }
+
+          let authorizedDuplicate =
+            Boolean(row.idempotency_key) && row.idempotency_key === idempotencyKey;
+
+          if (!authorizedDuplicate && incomingGuestToken) {
+            const tokRes = await client.query(
+              `SELECT token_hash, revoked_at, expires_at
+               FROM guest_order_tokens
+               WHERE order_id = $1 LIMIT 1`,
+              [row.id]
+            );
+            const tokRow = tokRes.rows[0];
+            if (
+              tokRow &&
+              !tokRow.revoked_at &&
+              new Date(tokRow.expires_at).getTime() > Date.now() &&
+              verifyGuestOrderTokenHash(incomingGuestToken, String(tokRow.token_hash))
+            ) {
+              authorizedDuplicate = true;
+            }
+          }
+
+          if (!authorizedDuplicate) {
+            await client.query("ROLLBACK");
+            return res.status(403).json({
+              error: "Unauthorized duplicate order reference.",
+            });
+          }
+
+          if (!row.idempotency_key) {
+            const patched = await client.query(
+              "UPDATE orders SET idempotency_key = $1, updated_at = NOW() WHERE id = $2 RETURNING *",
+              [idempotencyKey, row.id]
+            );
+            row = patched.rows[0] || row;
+          }
+
+          await client.query("COMMIT");
+          return res.status(200).json({ order: mapOrderRow(row), duplicate: true });
+        }
+
+        // 2. Lock optional payment session & enforce server-side payment rules before deducting stock
+        let verifiedSessionRow: any = null;
+        let effectivePaymentStatus: "paid" | "unpaid" = "unpaid";
+        let effectiveStatus = "pending";
+        let verifiedGatewayAt: string | null = null;
+
+        if (paymentChannel === "cod") {
+          effectivePaymentStatus = "unpaid";
+          effectiveStatus = "confirmed";
+        } else if (requestedPaymentStatus === "paid") {
+          if (!razorpayOrderId || !razorpayPaymentId) {
+            await client.query("ROLLBACK");
+            return res.status(400).json({
+              error:
+                "Verified Razorpay order ID and payment ID are required for paid online orders.",
+            });
+          }
+          const sessRes = await client.query(
+            `SELECT * FROM payment_sessions WHERE order_id = $1 LIMIT 1 FOR UPDATE`,
+            [razorpayOrderId]
+          );
+          if (sessRes.rows.length === 0) {
+            await client.query("ROLLBACK");
+            return res.status(402).json({
+              error: "Payment session not found or not verified by the Razorpay gateway.",
+            });
+          }
+          verifiedSessionRow = sessRes.rows[0];
+          if (verifiedSessionRow.user_id) {
+            await client.query("ROLLBACK");
+            return res.status(403).json({
+              error: "This payment session belongs to a registered customer account.",
+            });
+          }
+          if (
+            verifiedSessionRow.guest_token_hash &&
+            (!incomingGuestToken ||
+              !verifyGuestOrderTokenHash(
+                incomingGuestToken,
+                String(verifiedSessionRow.guest_token_hash)
+              ))
+          ) {
+            await client.query("ROLLBACK");
+            return res.status(403).json({
+              error: "Invalid or missing guest checkout token for this payment session.",
+            });
+          }
+          if (
+            !verifiedSessionRow.gateway_confirmed ||
+            verifiedSessionRow.razorpay_payment_id !== razorpayPaymentId
+          ) {
+            await client.query("ROLLBACK");
+            return res.status(402).json({
+              error:
+                "Payment has not been verified by the Razorpay gateway yet. Order cannot be marked paid.",
+            });
+          }
+          effectivePaymentStatus = "paid";
+          effectiveStatus = "completed";
+          verifiedGatewayAt =
+            verifiedSessionRow.confirmed_at || new Date().toISOString();
+        } else {
+          // Pending manual UPI verification
+          if (razorpayOrderId) {
+            const sessRes = await client.query(
+              "SELECT * FROM payment_sessions WHERE order_id = $1 LIMIT 1 FOR UPDATE",
+              [razorpayOrderId]
+            );
+            if (sessRes.rows.length > 0) {
+              const s = sessRes.rows[0];
+              if (s.user_id) {
+                await client.query("ROLLBACK");
+                return res.status(403).json({
+                  error: "This payment session belongs to a registered customer account.",
+                });
+              }
+              if (
+                s.guest_token_hash &&
+                (!incomingGuestToken ||
+                  !verifyGuestOrderTokenHash(incomingGuestToken, String(s.guest_token_hash)))
+              ) {
+                await client.query("ROLLBACK");
+                return res.status(403).json({
+                  error: "Invalid guest checkout token for this payment session.",
+                });
+              }
+              verifiedSessionRow = s;
+            }
+          }
+          effectivePaymentStatus = "unpaid";
+          effectiveStatus = "pending";
+        }
+
+        // 3. Validate product IDs, availability, sizes & stock, compute canonical prices from PostgreSQL & deduct stock atomically
+        const pricing = await validateAndPriceOrderItemsTx(
+          client,
+          o.items,
+          deliveryMethod,
+          { deductStock: true }
+        );
+
+        if (
+          effectivePaymentStatus === "paid" &&
+          verifiedSessionRow &&
+          Number(verifiedSessionRow.amount_in_paise) !== pricing.totalAmountInPaise
+        ) {
+          await client.query("ROLLBACK");
+          return res.status(400).json({
+            error: "Order total does not match verified payment session amount.",
+          });
+        }
+
+        // 4. Generate canonical server order ID and guest token hash
+        let serverOrderId =
+          verifiedSessionRow?.local_order_id &&
+          typeof verifiedSessionRow.local_order_id === "string"
+            ? String(verifiedSessionRow.local_order_id)
+            : `ORD-${crypto.randomBytes(4).toString("hex").toUpperCase()}`;
+
+        const idCheck = await client.query("SELECT id FROM orders WHERE id = $1 LIMIT 1", [
+          serverOrderId,
+        ]);
+        if (idCheck.rows.length > 0) {
+          serverOrderId = `ORD-${crypto.randomBytes(5).toString("hex").toUpperCase()}`;
+        }
+
+        const existingSessionTokenHash = verifiedSessionRow?.guest_token_hash
+          ? String(verifiedSessionRow.guest_token_hash)
+          : null;
+        const mintedGuestOrderToken = existingSessionTokenHash
+          ? undefined
+          : generateGuestOrderToken();
+        const storedTokenHash = existingSessionTokenHash
+          ? existingSessionTokenHash
+          : hashGuestOrderToken(mintedGuestOrderToken!);
+
+        const year = new Date().getFullYear();
+        const canonicalBillNumber =
+          (verifiedSessionRow?.bill_number && String(verifiedSessionRow.bill_number)) ||
+          (o.billNumber ? String(o.billNumber).trim() : null) ||
+          `BILL-TD-${year}-${serverOrderId.replace(/[^A-Z0-9]/gi, "").slice(-6).toUpperCase()}`;
+
+        const createdAt = new Date().toLocaleDateString("en-IN", {
+          day: "numeric",
+          month: "short",
+          year: "numeric",
+          hour: "2-digit",
+          minute: "2-digit",
+          second: "2-digit",
+        });
+
+        const canonicalPaymentMethod =
+          paymentChannel === "cod"
+            ? "Cash on Delivery (COD)"
+            : o.paymentMethod
+            ? String(o.paymentMethod)
+            : paymentChannel === "card"
+            ? "Razorpay Card"
+            : "UPI Payment";
+
+        const effectiveTransactionId =
+          paymentChannel === "cod"
+            ? o.transactionId
+              ? String(o.transactionId)
+              : `COD-${crypto.randomBytes(4).toString("hex").toUpperCase()}`
+            : effectivePaymentStatus === "paid"
+            ? razorpayPaymentId
+            : o.transactionId
+            ? String(o.transactionId).trim()
+            : verifiedSessionRow?.submitted_reference || null;
+
+        const inserted = await client.query(
+          `INSERT INTO orders (
+            id, user_id, is_guest, idempotency_key,
+            customer_name, customer_phone, customer_email,
+            customer_address, delivery_method, items, total_amount, status, created_at,
+            payment_method, payment_channel, payment_status, transaction_id,
+            bill_number, razorpay_order_id, razorpay_payment_id, razorpay_signature,
+            razorpay_me_url, gateway_confirmed_at, stock_deducted
+          ) VALUES (
+            $1, NULL, TRUE, $2,
+            $3, $4, $5,
+            $6, $7, $8::jsonb, $9, $10, $11,
+            $12, $13, $14, $15,
+            $16, $17, $18, $19,
+            $20, $21, TRUE
+          )
+          RETURNING *`,
+          [
+            serverOrderId,
+            idempotencyKey,
+            customerName,
+            customerPhone,
+            customerEmail,
+            customerAddress || null,
+            deliveryMethod,
+            JSON.stringify(pricing.items),
+            pricing.totalAmount,
+            effectiveStatus,
+            createdAt,
+            canonicalPaymentMethod,
+            paymentChannel,
+            effectivePaymentStatus,
+            effectiveTransactionId,
+            canonicalBillNumber,
+            razorpayOrderId,
+            effectivePaymentStatus === "paid" ? razorpayPaymentId : null,
+            effectivePaymentStatus === "paid" ? o.razorpaySignature || null : null,
+            o.razorpayMeUrl ? String(o.razorpayMeUrl) : null,
+            verifiedGatewayAt,
+          ]
+        );
+
+        await client.query(
+          `INSERT INTO guest_order_tokens (id, order_id, token_hash, expires_at)
+           VALUES ($1, $2, $3, NOW() + ($4 * INTERVAL '1 day'))
+           ON CONFLICT (order_id) DO NOTHING`,
+          [
+            `got_${serverOrderId}`,
+            serverOrderId,
+            storedTokenHash,
+            GUEST_ORDER_TOKEN_TTL_DAYS,
+          ]
+        );
+
+        if (paymentChannel === "cod") {
+          await enqueueOutboxDispatchTx(client, {
+            order: {
+              id: serverOrderId,
+              customerName,
+              customerPhone,
+              customerEmail,
+              customerAddress,
+              deliveryMethod,
+              items: pricing.items,
+              totalAmount: pricing.totalAmount,
+              status: effectiveStatus,
+              createdAt,
+              paymentChannel: "cod",
+              paymentMethod: canonicalPaymentMethod,
+              paymentStatus: "unpaid",
+              transactionId: effectiveTransactionId || undefined,
+              billNumber: canonicalBillNumber,
+            },
+            currencySymbol: "₹",
+            brandName: "THREAD DEN",
+            baseUrl,
+            eventType: "cod_order_fulfillment",
+          });
+          queuedCodDispatch = true;
+        }
+
+        await client.query("COMMIT");
+
+        if (queuedCodDispatch) {
+          void processOutboxJobForOrder(serverOrderId, baseUrl);
+        }
+
+        return res.status(201).json({
+          order: mapOrderRow(inserted.rows[0]),
+          ...(mintedGuestOrderToken ? { guestOrderToken: mintedGuestOrderToken } : {}),
+        });
+      } catch (txErr) {
+        await client.query("ROLLBACK").catch(() => {});
+        throw txErr;
+      } finally {
+        client.release();
+      }
+    } catch (err) {
+      return handleDbError(res, err, "Failed to save guest order.");
+    }
+  });
+
+  app.get("/api/db/guest-orders/:id", async (req, res) => {
+    if (!isPostgresConfigured()) {
+      return res.status(503).json({
+        configured: false,
+        error: "PostgreSQL database is not configured yet.",
+      });
+    }
+    const orderId = String(req.params.id || "").trim();
+    if (!orderId) {
+      return res.status(400).json({ error: "Order ID is required." });
+    }
+
+    try {
+      const pool = await ensurePgSchema();
+      const rawToken = extractGuestOrderToken(req);
+      const authz = await authorizeGuestOrderAccess(pool, orderId, rawToken);
+      if (!authz.ok) {
+        const denied = authz as { ok: false; status: number; error: string };
+        return res.status(denied.status).json({ error: denied.error });
+      }
+      return res.json({ order: mapOrderRow(authz.orderRow) });
+    } catch (err) {
+      return handleDbError(res, err, "Failed to fetch guest order.");
+    }
+  });
+
+  app.get("/api/db/guest-orders/:id/invoice", async (req, res) => {
+    if (!isPostgresConfigured()) {
+      return res.status(503).json({
+        configured: false,
+        error: "PostgreSQL database is not configured yet.",
+      });
+    }
+    const orderId = String(req.params.id || "").trim();
+    if (!orderId) {
+      return res.status(400).json({ error: "Order ID is required." });
+    }
+
+    try {
+      const pool = await ensurePgSchema();
+      const rawToken = extractGuestOrderToken(req);
+      const authz = await authorizeGuestOrderAccess(pool, orderId, rawToken);
+      if (!authz.ok) {
+        const denied = authz as { ok: false; status: number; error: string };
+        return res.status(denied.status).json({ error: denied.error });
+      }
+      const canonicalOrder = mapDbOrderRowToDispatchPayload(authz.orderRow);
+      const generated = await generateAndStorePdfBill({
+        order: canonicalOrder,
+        currencySymbol: "₹",
+        brandName: "THREAD DEN",
+        baseUrl: getPublicBaseUrl(req),
+      });
+      res.setHeader("Content-Type", "application/pdf");
+      res.setHeader(
+        "Content-Disposition",
+        `inline; filename="${generated.filename}"`
+      );
+      res.setHeader("Cache-Control", "no-store");
+      return res.send(generated.buffer);
+    } catch (err) {
+      return handleDbError(res, err, "Failed to generate guest order invoice.");
+    }
+  });
+
+  app.post("/api/db/guest-orders/:id/revoke", async (req, res) => {
+    if (!isPostgresConfigured()) {
+      return res.status(503).json({
+        configured: false,
+        error: "PostgreSQL database is not configured yet.",
+      });
+    }
+    const orderId = String(req.params.id || "").trim();
+    if (!orderId) {
+      return res.status(400).json({ error: "Order ID is required." });
+    }
+
+    try {
+      const pool = await ensurePgSchema();
+      const { payload: auth, viaCookie } = resolveAuthFromRequest(req, "admin");
+      if (viaCookie && !passesCsrfCheck(req)) {
+        return res.status(403).json({ error: "Invalid request origin." });
+      }
+      if (auth?.role !== "admin") {
+        if (req.headers.origin && !passesCsrfCheck(req)) {
+          return res.status(403).json({ error: "Invalid request origin." });
+        }
+        const rawToken = extractGuestOrderToken(req);
+        const authz = await authorizeGuestOrderAccess(pool, orderId, rawToken);
+        if (!authz.ok) {
+          const denied = authz as { ok: false; status: number; error: string };
+          return res.status(denied.status).json({ error: denied.error });
+        }
+      }
+      await pool.query(
+        `UPDATE guest_order_tokens
+         SET revoked_at = NOW()
+         WHERE order_id = $1 AND revoked_at IS NULL`,
+        [orderId]
+      );
+      return res.json({ revoked: true, orderId });
+    } catch (err) {
+      return handleDbError(res, err, "Failed to revoke guest order access token.");
+    }
+  });
+
   app.get("/api/db/orders", requireAuth("any"), async (req: AuthedRequest, res) => {
     try {
       const pool = await ensurePgSchema();
@@ -960,7 +1483,7 @@ export function registerDbRoutes(app: express.Express) {
         req.auth?.role === "admin"
           ? await pool.query("SELECT * FROM orders ORDER BY created_ts DESC LIMIT 500")
           : await pool.query(
-              "SELECT * FROM orders WHERE user_id = $1 ORDER BY created_ts DESC LIMIT 200",
+              "SELECT * FROM orders WHERE user_id = $1 AND user_id IS NOT NULL ORDER BY created_ts DESC LIMIT 200",
               [req.auth?.sub]
             );
       return res.json({ orders: result.rows.map(mapOrderRow) });
@@ -976,14 +1499,21 @@ export function registerDbRoutes(app: express.Express) {
     }
     const ownerUserId =
       req.auth?.role === "customer" ? req.auth.sub : o.userId || null;
+    if (!ownerUserId && req.auth?.role !== "admin") {
+      return res.status(403).json({ error: "Authenticated customer account required." });
+    }
 
+    const deliveryMethod: "pickup" | "delivery" =
+      o.deliveryMethod === "pickup" ? "pickup" : "delivery";
     const paymentChannel =
       o.paymentChannel === "cod" ? "cod" : o.paymentChannel === "card" ? "card" : "upi";
     const requestedPaymentStatus = o.paymentStatus === "paid" ? "paid" : "unpaid";
     const razorpayOrderId = o.razorpayOrderId ? String(o.razorpayOrderId).trim() : null;
     const razorpayPaymentId = o.razorpayPaymentId ? String(o.razorpayPaymentId).trim() : null;
-    const totalAmount = Number(o.totalAmount ?? 0);
-    const totalAmountInPaise = Math.round(totalAmount * 100);
+    const idempotencyKey =
+      typeof o.idempotencyKey === "string" && o.idempotencyKey.trim().length >= 8
+        ? o.idempotencyKey.trim()
+        : null;
     const baseUrl = getPublicBaseUrl(req);
 
     try {
@@ -994,20 +1524,30 @@ export function registerDbRoutes(app: express.Express) {
       try {
         await client.query("BEGIN");
 
-        // 1. Idempotency check across id, razorpay_order_id, razorpay_payment_id
-        //    (e.g. if webhook/verify-payment already persisted the paid order transactionally)
+        // 1. Idempotency check across id, idempotency_key, razorpay_order_id, razorpay_payment_id
         const existingRes = await client.query(
           `SELECT * FROM orders
            WHERE id = $1
-              OR ($2::text IS NOT NULL AND razorpay_order_id = $2)
-              OR ($3::text IS NOT NULL AND razorpay_payment_id = $3)
+              OR ($2::text IS NOT NULL AND idempotency_key = $2)
+              OR ($3::text IS NOT NULL AND razorpay_order_id = $3)
+              OR ($4::text IS NOT NULL AND razorpay_payment_id = $4)
            LIMIT 1
            FOR UPDATE`,
-          [String(o.id), razorpayOrderId, razorpayPaymentId]
+          [String(o.id), idempotencyKey, razorpayOrderId, razorpayPaymentId]
         );
         if (existingRes.rows.length > 0) {
           let row = existingRes.rows[0];
-          if (!row.user_id && ownerUserId) {
+          if (
+            req.auth?.role !== "admin" &&
+            row.user_id &&
+            String(row.user_id) !== req.auth?.sub
+          ) {
+            await client.query("ROLLBACK");
+            return res.status(403).json({
+              error: "This order belongs to another customer account.",
+            });
+          }
+          if (!row.user_id && ownerUserId && !row.is_guest) {
             const patched = await client.query(
               "UPDATE orders SET user_id = $1, updated_at = NOW() WHERE id = $2 RETURNING *",
               [ownerUserId, row.id]
@@ -1019,6 +1559,7 @@ export function registerDbRoutes(app: express.Express) {
         }
 
         // 2. Enforce strict server-side payment verification rules
+        let verifiedSessionRow: any = null;
         let effectivePaymentStatus: "paid" | "unpaid" = "unpaid";
         let effectiveStatus = String(o.status || "pending");
         let verifiedGatewayAt: string | null = null;
@@ -1035,7 +1576,7 @@ export function registerDbRoutes(app: express.Express) {
             });
           }
           const sessRes = await client.query(
-            `SELECT gateway_confirmed, razorpay_payment_id, amount_in_paise, confirmed_at
+            `SELECT user_id, gateway_confirmed, razorpay_payment_id, amount_in_paise, confirmed_at
              FROM payment_sessions WHERE order_id = $1 LIMIT 1 FOR UPDATE`,
             [razorpayOrderId]
           );
@@ -1050,53 +1591,74 @@ export function registerDbRoutes(app: express.Express) {
                 "Payment has not been verified by the Razorpay gateway yet. Order cannot be marked paid.",
             });
           }
-          if (Number(sessRes.rows[0].amount_in_paise) !== totalAmountInPaise) {
+          verifiedSessionRow = sessRes.rows[0];
+          if (
+            req.auth?.role !== "admin" &&
+            verifiedSessionRow.user_id &&
+            String(verifiedSessionRow.user_id) !== req.auth?.sub
+          ) {
             await client.query("ROLLBACK");
-            return res.status(400).json({
-              error: "Order total does not match verified payment session amount.",
+            return res.status(403).json({
+              error: "This payment session belongs to another customer.",
             });
           }
           effectivePaymentStatus = "paid";
           verifiedGatewayAt =
-            sessRes.rows[0].confirmed_at || o.gatewayConfirmedAt || new Date().toISOString();
+            verifiedSessionRow.confirmed_at || o.gatewayConfirmedAt || new Date().toISOString();
         } else {
           // Pending UPI / manual verification order — must remain unpaid + pending until merchant verifies
           effectivePaymentStatus = "unpaid";
           effectiveStatus = "pending";
         }
 
-        // 3. Validate & deduct inventory stock atomically in deterministic product order
-        await deductStockForOrderItems(client, o.items);
+        // 3. Validate catalog pricing, availability, sizes & deduct stock atomically from PostgreSQL
+        const pricing = await validateAndPriceOrderItemsTx(
+          client,
+          o.items,
+          deliveryMethod,
+          { deductStock: true }
+        );
 
-        // 4. Insert order record with stock_deducted = TRUE
+        if (
+          verifiedSessionRow &&
+          Number(verifiedSessionRow.amount_in_paise) !== pricing.totalAmountInPaise
+        ) {
+          await client.query("ROLLBACK");
+          return res.status(400).json({
+            error: "Order total does not match verified payment session amount.",
+          });
+        }
+
+        // 4. Insert order record with canonical items/totalAmount and stock_deducted = TRUE
         const createdAt = String(o.createdAt || new Date().toISOString());
         const inserted = await client.query(
           `INSERT INTO orders (
-            id, user_id, customer_name, customer_phone, customer_email,
+            id, user_id, is_guest, idempotency_key, customer_name, customer_phone, customer_email,
             customer_address, delivery_method, items, total_amount, status, created_at,
             payment_method, payment_channel, payment_status, transaction_id,
             bill_number, razorpay_order_id, razorpay_payment_id, razorpay_signature,
             razorpay_me_url, gateway_confirmed_at, pdf_url, pdf_filename,
             tracking_number, carrier, estimated_delivery, dispatch_status, stock_deducted
           ) VALUES (
-            $1, $2, $3, $4, $5,
-            $6, $7, $8::jsonb, $9, $10, $11,
-            $12, $13, $14, $15,
-            $16, $17, $18, $19,
-            $20, $21, $22, $23,
-            $24, $25, $26, $27::jsonb, TRUE
+            $1, $2, FALSE, $3, $4, $5, $6,
+            $7, $8, $9::jsonb, $10, $11, $12,
+            $13, $14, $15, $16,
+            $17, $18, $19, $20,
+            $21, $22, $23, $24,
+            $25, $26, $27, $28::jsonb, TRUE
           )
           RETURNING *`,
           [
             String(o.id),
             ownerUserId,
+            idempotencyKey,
             String(o.customerName),
             String(o.customerPhone || ""),
             o.customerEmail || null,
-            o.customerAddress || null,
-            o.deliveryMethod === "pickup" ? "pickup" : "delivery",
-            JSON.stringify(o.items),
-            totalAmount,
+            deliveryMethod === "delivery" ? o.customerAddress || null : null,
+            deliveryMethod,
+            JSON.stringify(pricing.items),
+            pricing.totalAmount,
             effectiveStatus,
             createdAt,
             o.paymentMethod || null,
@@ -1127,10 +1689,10 @@ export function registerDbRoutes(app: express.Express) {
               customerPhone: String(o.customerPhone || ""),
               customerEmail: o.customerEmail || undefined,
               customerAddress:
-                o.deliveryMethod === "delivery" ? o.customerAddress || undefined : undefined,
-              deliveryMethod: o.deliveryMethod === "pickup" ? "pickup" : "delivery",
-              items: o.items,
-              totalAmount,
+                deliveryMethod === "delivery" ? o.customerAddress || undefined : undefined,
+              deliveryMethod,
+              items: pricing.items,
+              totalAmount: pricing.totalAmount,
               status: effectiveStatus,
               createdAt,
               paymentChannel: "cod",

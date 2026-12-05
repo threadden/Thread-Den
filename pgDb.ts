@@ -257,6 +257,8 @@ export async function ensurePgSchema(): Promise<Pool> {
           estimated_delivery TEXT,
           dispatch_status JSONB,
           stock_deducted BOOLEAN,
+          is_guest BOOLEAN NOT NULL DEFAULT FALSE,
+          idempotency_key TEXT,
           created_ts TIMESTAMPTZ NOT NULL DEFAULT NOW(),
           updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
         );
@@ -279,11 +281,16 @@ export async function ensurePgSchema(): Promise<Pool> {
         ALTER TABLE orders ADD COLUMN IF NOT EXISTS estimated_delivery TEXT;
         ALTER TABLE orders ADD COLUMN IF NOT EXISTS dispatch_status JSONB;
         ALTER TABLE orders ADD COLUMN IF NOT EXISTS stock_deducted BOOLEAN;
+        ALTER TABLE orders ADD COLUMN IF NOT EXISTS is_guest BOOLEAN NOT NULL DEFAULT FALSE;
+        ALTER TABLE orders ADD COLUMN IF NOT EXISTS idempotency_key TEXT;
         ALTER TABLE orders ADD COLUMN IF NOT EXISTS created_ts TIMESTAMPTZ NOT NULL DEFAULT NOW();
         ALTER TABLE orders ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
 
         CREATE INDEX IF NOT EXISTS idx_orders_user_id ON orders (user_id);
+        CREATE INDEX IF NOT EXISTS idx_orders_is_guest ON orders (is_guest);
         CREATE INDEX IF NOT EXISTS idx_orders_created_ts ON orders (created_ts DESC);
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_idempotency_key_unique
+          ON orders (idempotency_key) WHERE idempotency_key IS NOT NULL AND idempotency_key <> '';
         CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_razorpay_payment_id_unique
           ON orders (razorpay_payment_id) WHERE razorpay_payment_id IS NOT NULL AND razorpay_payment_id <> '';
         CREATE INDEX IF NOT EXISTS idx_orders_razorpay_order_id
@@ -346,6 +353,7 @@ export async function ensurePgSchema(): Promise<Pool> {
         );
 
         ALTER TABLE payment_sessions ADD COLUMN IF NOT EXISTS user_id TEXT;
+        ALTER TABLE payment_sessions ADD COLUMN IF NOT EXISTS guest_token_hash TEXT;
         ALTER TABLE payment_sessions ADD COLUMN IF NOT EXISTS verification_status TEXT NOT NULL DEFAULT 'pending';
         ALTER TABLE payment_sessions ADD COLUMN IF NOT EXISTS submitted_reference TEXT;
 
@@ -421,6 +429,19 @@ export async function ensurePgSchema(): Promise<Pool> {
 
         CREATE INDEX IF NOT EXISTS idx_unreconciled_payments_status
           ON unreconciled_payments (status, created_ts DESC);
+
+        CREATE TABLE IF NOT EXISTS guest_order_tokens (
+          id TEXT PRIMARY KEY,
+          order_id TEXT NOT NULL UNIQUE REFERENCES orders(id) ON DELETE CASCADE,
+          token_hash TEXT NOT NULL UNIQUE,
+          expires_at TIMESTAMPTZ NOT NULL,
+          revoked_at TIMESTAMPTZ,
+          last_used_at TIMESTAMPTZ,
+          created_ts TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_guest_order_tokens_hash
+          ON guest_order_tokens (token_hash) WHERE revoked_at IS NULL;
       `);
     })().catch((err) => {
       globalThis.__tdPgSchemaPromise = undefined;
@@ -613,11 +634,13 @@ export function resolveAuthFromRequest(
 
   if (preferRole === "admin") {
     const payload = adminToken ? verifyAuthToken(adminToken) : null;
-    return { payload: payload?.role === "admin" ? payload : null, viaCookie: true };
+    const valid = payload?.role === "admin" ? payload : null;
+    return { payload: valid, viaCookie: Boolean(valid) };
   }
   if (preferRole === "customer") {
     const payload = customerToken ? verifyAuthToken(customerToken) : null;
-    return { payload: payload?.role === "customer" ? payload : null, viaCookie: true };
+    const valid = payload?.role === "customer" ? payload : null;
+    return { payload: valid, viaCookie: Boolean(valid) };
   }
 
   const adminPayload = adminToken ? verifyAuthToken(adminToken) : null;
@@ -630,3 +653,108 @@ export function resolveAuthFromRequest(
   }
   return { payload: null, viaCookie: false };
 }
+
+// ============================================================================
+// Guest Order Access Tokens (256-bit Random, SHA-256 Hashed at Rest)
+// ============================================================================
+
+export const GUEST_ORDER_TOKEN_TTL_DAYS = 30;
+
+export function generateGuestOrderToken(): string {
+  return crypto.randomBytes(32).toString("base64url");
+}
+
+export function hashGuestOrderToken(rawToken: string): string {
+  return crypto.createHash("sha256").update(rawToken.trim(), "utf8").digest("hex");
+}
+
+export function verifyGuestOrderTokenHash(rawToken: string, storedHash: string): boolean {
+  const cleanRaw = rawToken.trim();
+  const cleanExpected = storedHash.trim().toLowerCase();
+  if (!cleanRaw || !cleanExpected) return false;
+  const computed = hashGuestOrderToken(cleanRaw);
+  const bufA = Buffer.from(computed, "utf8");
+  const bufB = Buffer.from(cleanExpected, "utf8");
+  return bufA.length === bufB.length && crypto.timingSafeEqual(bufA, bufB);
+}
+
+export function extractGuestOrderToken(req: Request): string | null {
+  const directHeader = req.headers["x-guest-order-token"];
+  if (typeof directHeader === "string" && directHeader.trim()) {
+    return directHeader.trim();
+  }
+  if (Array.isArray(directHeader) && directHeader[0]?.trim()) {
+    return directHeader[0].trim();
+  }
+  const authHeader = req.headers.authorization;
+  if (typeof authHeader === "string" && authHeader.startsWith("Guest ")) {
+    const token = authHeader.slice("Guest ".length).trim();
+    if (token) return token;
+  }
+  return null;
+}
+
+export type GuestOrderAuthResult =
+  | { ok: true; orderRow: any }
+  | { ok: false; status: 401 | 403 | 404; error: string };
+
+export async function authorizeGuestOrderAccess(
+  db: Pool,
+  orderId: string,
+  rawToken: string | null
+): Promise<GuestOrderAuthResult> {
+  if (!rawToken || !rawToken.trim()) {
+    return { ok: false, status: 401, error: "Guest order access token is required." };
+  }
+
+  const res = await db.query(
+    `SELECT o.*,
+            t.id AS guest_token_id,
+            t.token_hash AS guest_token_hash,
+            t.expires_at AS guest_token_expires_at,
+            t.revoked_at AS guest_token_revoked_at
+     FROM orders o
+     LEFT JOIN guest_order_tokens t ON t.order_id = o.id
+     WHERE o.id = $1
+     LIMIT 1`,
+    [orderId]
+  );
+
+  if (res.rows.length === 0) {
+    return { ok: false, status: 404, error: "Order not found." };
+  }
+
+  const row = res.rows[0];
+  if (row.user_id || !row.is_guest) {
+    return {
+      ok: false,
+      status: 403,
+      error: "This order belongs to a registered customer account and cannot be accessed with a guest token.",
+    };
+  }
+
+  if (!row.guest_token_hash || !row.guest_token_id) {
+    return { ok: false, status: 403, error: "Guest access token is not valid for this order." };
+  }
+
+  if (row.guest_token_revoked_at) {
+    return { ok: false, status: 403, error: "Guest order access token has been revoked." };
+  }
+
+  if (!row.guest_token_expires_at || new Date(row.guest_token_expires_at).getTime() <= Date.now()) {
+    return { ok: false, status: 403, error: "Guest order access token has expired." };
+  }
+
+  if (!verifyGuestOrderTokenHash(rawToken, String(row.guest_token_hash))) {
+    return { ok: false, status: 403, error: "Invalid guest order access token." };
+  }
+
+  await db
+    .query("UPDATE guest_order_tokens SET last_used_at = NOW() WHERE id = $1", [
+      row.guest_token_id,
+    ])
+    .catch(() => {});
+
+  return { ok: true, orderRow: row };
+}
+

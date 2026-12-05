@@ -1717,6 +1717,11 @@ Please confirm that you have this size and color ready for handover. Thank you!`
                         <span className="px-2 py-0.5 rounded-full text-[10px] font-mono font-bold uppercase bg-zinc-800 text-zinc-300">
                           {o.deliveryMethod === "delivery" ? "🚚 Home Delivery" : "🏬 Studio Pickup"}
                         </span>
+                        {(o.isGuest || !o.userId) && (
+                          <span className="px-2 py-0.5 rounded-full text-[10px] font-mono font-bold uppercase bg-zinc-800/90 text-zinc-300 border border-zinc-700">
+                            Guest
+                          </span>
+                        )}
                       </div>
 
                       <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs font-mono text-zinc-300">

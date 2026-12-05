@@ -7,10 +7,13 @@ import {
   PdfOrderPayload,
 } from "./pdfInvoice";
 import {
+  authorizeGuestOrderAccess,
   ensurePgSchema,
+  extractGuestOrderToken,
   isPostgresConfigured,
   passesCsrfCheck,
   resolveAuthFromRequest,
+  type AuthTokenPayload,
 } from "./pgDb";
 import { processOutboxJobForOrder } from "./fulfillmentOutbox";
 
@@ -2045,18 +2048,8 @@ export function registerNotificationRoutes(app: express.Application) {
         adminRequested ? "admin" : "any"
       );
 
-      if (!auth) {
-        return res.status(401).json({
-          error: adminRequested
-            ? "Administrator authentication required."
-            : "Customer or administrator authentication required.",
-        });
-      }
-      if (viaCookie && !passesCsrfCheck(req)) {
+      if ((viaCookie || req.headers.origin) && !passesCsrfCheck(req)) {
         return res.status(403).json({ error: "Invalid request origin." });
-      }
-      if (adminRequested && auth.role !== "admin") {
-        return res.status(403).json({ error: "Administrator access required." });
       }
 
       const orderId = String(body.orderId || body.order?.id || "").trim();
@@ -2064,21 +2057,54 @@ export function registerNotificationRoutes(app: express.Application) {
         return res.status(400).json({ error: "Order ID is required." });
       }
 
-      const pool = await ensurePgSchema();
-      const ordRes = await pool.query("SELECT * FROM orders WHERE id = $1 LIMIT 1", [
-        orderId,
-      ]);
-      if (ordRes.rows.length === 0) {
-        return res.status(404).json({ error: "Order not found." });
+      if (adminRequested) {
+        if (!auth) {
+          return res.status(401).json({ error: "Administrator authentication required." });
+        }
+        if (auth.role !== "admin") {
+          return res.status(403).json({ error: "Administrator access required." });
+        }
       }
 
-      const ordRow = ordRes.rows[0];
-      if (auth.role !== "admin") {
+      const pool = await ensurePgSchema();
+      const guestToken = !auth ? extractGuestOrderToken(req) : null;
+      let ordRow: any;
+      let actorLabel = auth?.role || "guest";
+
+      if (auth?.role === "admin") {
+        const ordRes = await pool.query("SELECT * FROM orders WHERE id = $1 LIMIT 1", [
+          orderId,
+        ]);
+        if (ordRes.rows.length === 0) {
+          return res.status(404).json({ error: "Order not found." });
+        }
+        ordRow = ordRes.rows[0];
+      } else if (auth?.role === "customer") {
+        const ordRes = await pool.query("SELECT * FROM orders WHERE id = $1 LIMIT 1", [
+          orderId,
+        ]);
+        if (ordRes.rows.length === 0) {
+          return res.status(404).json({ error: "Order not found." });
+        }
+        ordRow = ordRes.rows[0];
         if (!ordRow.user_id || String(ordRow.user_id) !== auth.sub) {
           return res.status(403).json({
             error: "You do not have permission to dispatch notifications for this order.",
           });
         }
+      } else if (guestToken) {
+        const guestAuth = await authorizeGuestOrderAccess(pool, orderId, guestToken);
+        if (!guestAuth.ok) {
+          const denied = guestAuth as { ok: false; status: number; error: string };
+          return res.status(denied.status).json({ error: denied.error });
+        }
+        ordRow = guestAuth.orderRow;
+        actorLabel = "guest";
+      } else {
+        return res.status(401).json({
+          error:
+            "Customer authentication or valid guest order token is required.",
+        });
       }
 
       const canonicalOrder = mapDbOrderRowToDispatchPayload(ordRow);
@@ -2088,7 +2114,7 @@ export function registerNotificationRoutes(app: express.Application) {
       const outboxJobId = `outbox_${canonicalOrder.id}`;
       const eventKey = normalizeOrderEventKey(canonicalOrder);
       const forceResend = Boolean(body.forceResend);
-      const recoverUncertain = Boolean(auth.role === "admin" && body.recoverUncertain);
+      const recoverUncertain = Boolean(auth?.role === "admin" && body.recoverUncertain);
 
       if (!forceResend) {
         const existingOutbox = await pool.query(
@@ -2157,8 +2183,8 @@ export function registerNotificationRoutes(app: express.Application) {
         });
       }
 
-      // Authenticated customer/admin explicit manual resend on canonical PostgreSQL order
-      const manualWorkerId = `manual_${auth.role}_${process.pid}_${crypto.randomUUID()}`;
+      // Authenticated customer/admin or authorized guest explicit manual resend on canonical PostgreSQL order
+      const manualWorkerId = `manual_${actorLabel}_${process.pid}_${crypto.randomUUID()}`;
       const response = await dispatchOrderNotificationsToUser({
         order: canonicalOrder,
         currencySymbol,
@@ -2248,12 +2274,7 @@ export function registerNotificationRoutes(app: express.Application) {
       };
 
       const { payload: auth, viaCookie } = resolveAuthFromRequest(req, "any");
-      if (!auth) {
-        return res.status(401).json({
-          error: "Customer or administrator authentication required.",
-        });
-      }
-      if (viaCookie && !passesCsrfCheck(req)) {
+      if ((viaCookie || req.headers.origin) && !passesCsrfCheck(req)) {
         return res.status(403).json({ error: "Invalid request origin." });
       }
 
@@ -2263,20 +2284,43 @@ export function registerNotificationRoutes(app: express.Application) {
       }
 
       const pool = await ensurePgSchema();
-      const ordRes = await pool.query("SELECT * FROM orders WHERE id = $1 LIMIT 1", [
-        orderId,
-      ]);
-      if (ordRes.rows.length === 0) {
-        return res.status(404).json({ error: "Order not found." });
-      }
+      const guestToken = !auth ? extractGuestOrderToken(req) : null;
+      let ordRow: any;
+      let actorLabel = auth?.role || "guest";
 
-      const ordRow = ordRes.rows[0];
-      if (auth.role !== "admin") {
+      if (auth?.role === "admin") {
+        const ordRes = await pool.query("SELECT * FROM orders WHERE id = $1 LIMIT 1", [
+          orderId,
+        ]);
+        if (ordRes.rows.length === 0) {
+          return res.status(404).json({ error: "Order not found." });
+        }
+        ordRow = ordRes.rows[0];
+      } else if (auth?.role === "customer") {
+        const ordRes = await pool.query("SELECT * FROM orders WHERE id = $1 LIMIT 1", [
+          orderId,
+        ]);
+        if (ordRes.rows.length === 0) {
+          return res.status(404).json({ error: "Order not found." });
+        }
+        ordRow = ordRes.rows[0];
         if (!ordRow.user_id || String(ordRow.user_id) !== auth.sub) {
           return res.status(403).json({
             error: "You do not have permission to send invoices for this order.",
           });
         }
+      } else if (guestToken) {
+        const guestAuth = await authorizeGuestOrderAccess(pool, orderId, guestToken);
+        if (!guestAuth.ok) {
+          const denied = guestAuth as { ok: false; status: number; error: string };
+          return res.status(denied.status).json({ error: denied.error });
+        }
+        ordRow = guestAuth.orderRow;
+        actorLabel = "guest";
+      } else {
+        return res.status(401).json({
+          error: "Customer authentication or valid guest order token is required.",
+        });
       }
 
       const canonicalOrder = mapDbOrderRowToDispatchPayload(ordRow);
@@ -2285,7 +2329,7 @@ export function registerNotificationRoutes(app: express.Application) {
       const baseUrl = getPublicBaseUrl(req);
       const eventKey = normalizeOrderEventKey(canonicalOrder);
       const billNo = canonicalOrder.billNumber || `BILL-${canonicalOrder.id}`;
-      const workerId = `bill_resend_${auth.role}_${process.pid}_${crypto.randomUUID()}`;
+      const workerId = `bill_resend_${actorLabel}_${process.pid}_${crypto.randomUUID()}`;
 
       const claim = await claimChannelDelivery({
         orderId: canonicalOrder.id,
@@ -2295,7 +2339,7 @@ export function registerNotificationRoutes(app: express.Application) {
         providerHint: hasSmtpConfig() ? "SMTP" : hasResendConfig() ? "Resend" : "Email",
         claimedBy: workerId,
         forceResend: true,
-        recoverUncertain: auth.role === "admin",
+        recoverUncertain: auth?.role === "admin",
       });
 
       const billSubject = `${brandName} — Official PDF Tax Invoice ${billNo} (#${canonicalOrder.id})`;

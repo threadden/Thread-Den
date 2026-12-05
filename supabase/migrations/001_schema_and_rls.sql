@@ -45,11 +45,16 @@ ALTER TABLE IF EXISTS orders ADD COLUMN IF NOT EXISTS dispatch_status JSONB;
 -- orders retain NULL (unverified historical deduction state) rather than assuming stock
 -- was already deducted or rewriting historical rows.
 ALTER TABLE IF EXISTS orders ADD COLUMN IF NOT EXISTS stock_deducted BOOLEAN;
+ALTER TABLE IF EXISTS orders ADD COLUMN IF NOT EXISTS is_guest BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE IF EXISTS orders ADD COLUMN IF NOT EXISTS idempotency_key TEXT;
 ALTER TABLE IF EXISTS orders ADD COLUMN IF NOT EXISTS created_ts TIMESTAMPTZ NOT NULL DEFAULT NOW();
 ALTER TABLE IF EXISTS orders ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
 
 CREATE INDEX IF NOT EXISTS idx_orders_user_id ON orders (user_id);
+CREATE INDEX IF NOT EXISTS idx_orders_is_guest ON orders (is_guest);
 CREATE INDEX IF NOT EXISTS idx_orders_created_ts ON orders (created_ts DESC);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_idempotency_key_unique
+  ON orders (idempotency_key) WHERE idempotency_key IS NOT NULL AND idempotency_key <> '';
 CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_razorpay_payment_id_unique
   ON orders (razorpay_payment_id) WHERE razorpay_payment_id IS NOT NULL AND razorpay_payment_id <> '';
 CREATE INDEX IF NOT EXISTS idx_orders_razorpay_order_id
@@ -96,6 +101,7 @@ CREATE TABLE IF NOT EXISTS payment_sessions (
 );
 
 ALTER TABLE IF EXISTS payment_sessions ADD COLUMN IF NOT EXISTS user_id TEXT;
+ALTER TABLE IF EXISTS payment_sessions ADD COLUMN IF NOT EXISTS guest_token_hash TEXT;
 ALTER TABLE IF EXISTS payment_sessions ADD COLUMN IF NOT EXISTS verification_status TEXT NOT NULL DEFAULT 'pending';
 ALTER TABLE IF EXISTS payment_sessions ADD COLUMN IF NOT EXISTS submitted_reference TEXT;
 
@@ -175,7 +181,21 @@ CREATE TABLE IF NOT EXISTS unreconciled_payments (
 CREATE INDEX IF NOT EXISTS idx_unreconciled_payments_status
   ON unreconciled_payments (status, created_ts DESC);
 
--- 6. Row Level Security (RLS) for Server-Side Express Architecture
+-- 6. Guest Order Access Tokens (stores ONLY SHA-256 hash, bound 1:1 to a single guest order)
+CREATE TABLE IF NOT EXISTS guest_order_tokens (
+  id TEXT PRIMARY KEY,
+  order_id TEXT NOT NULL UNIQUE REFERENCES orders(id) ON DELETE CASCADE,
+  token_hash TEXT NOT NULL UNIQUE,
+  expires_at TIMESTAMPTZ NOT NULL,
+  revoked_at TIMESTAMPTZ,
+  last_used_at TIMESTAMPTZ,
+  created_ts TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_guest_order_tokens_hash
+  ON guest_order_tokens (token_hash) WHERE revoked_at IS NULL;
+
+-- 7. Row Level Security (RLS) for Server-Side Express Architecture
 -- All database operations execute through the trusted Express backend (`postgres` / `service_role`).
 -- Enabling RLS with no permissive policies for `anon` or `authenticated` blocks direct
 -- browser PostgREST exposure while allowing the backend connection full operational access.
@@ -188,6 +208,7 @@ ALTER TABLE payment_sessions ENABLE ROW LEVEL SECURITY;
 ALTER TABLE fulfillment_outbox ENABLE ROW LEVEL SECURITY;
 ALTER TABLE fulfillment_deliveries ENABLE ROW LEVEL SECURITY;
 ALTER TABLE unreconciled_payments ENABLE ROW LEVEL SECURITY;
+ALTER TABLE guest_order_tokens ENABLE ROW LEVEL SECURITY;
 
-REVOKE ALL ON TABLE users, admins, products, orders, reviews, payment_sessions, fulfillment_outbox, fulfillment_deliveries, unreconciled_payments FROM anon;
-REVOKE ALL ON TABLE users, admins, products, orders, reviews, payment_sessions, fulfillment_outbox, fulfillment_deliveries, unreconciled_payments FROM authenticated;
+REVOKE ALL ON TABLE users, admins, products, orders, reviews, payment_sessions, fulfillment_outbox, fulfillment_deliveries, unreconciled_payments, guest_order_tokens FROM anon;
+REVOKE ALL ON TABLE users, admins, products, orders, reviews, payment_sessions, fulfillment_outbox, fulfillment_deliveries, unreconciled_payments, guest_order_tokens FROM authenticated;

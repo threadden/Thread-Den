@@ -5,19 +5,27 @@ import QRCode from "qrcode";
 import { getPublicBaseUrl, PdfOrderItem } from "./pdfInvoice";
 import {
   ensurePgSchema,
+  extractGuestOrderToken,
+  generateGuestOrderToken,
+  hashGuestOrderToken,
   isPostgresConfigured,
   parseCookies,
+  passesCsrfCheck,
+  resolveAuthFromRequest,
   verifyAuthToken,
+  verifyGuestOrderTokenHash,
 } from "./pgDb";
 import {
   confirmGatewayPaymentTransactional,
   InsufficientStockError,
   mapDbSessionRow,
+  OrderValidationError,
   PaymentConflictError,
   PersistedPaymentSession,
   processOutboxJobForOrder,
   reconcileOrphanWebhookPaymentTransactional,
   sweepDueOutboxJobs,
+  validateAndPriceOrderItemsTx,
 } from "./fulfillmentOutbox";
 
 const DEFAULT_RAZORPAY_ME_URL = "https://razorpay.me/@johnraj";
@@ -93,7 +101,11 @@ function verifyRazorpayHmacSignature(
 }
 
 function mapRazorpaySdkError(err: any): { status: number; message: string } {
-  if (err instanceof InsufficientStockError || err instanceof PaymentConflictError) {
+  if (
+    err instanceof OrderValidationError ||
+    err instanceof InsufficientStockError ||
+    err instanceof PaymentConflictError
+  ) {
     return { status: err.statusCode, message: err.message };
   }
   const statusCode = Number(err?.statusCode || err?.status || 0);
@@ -182,26 +194,60 @@ function resolveCustomerUserId(req: express.Request): string | undefined {
 // PostgreSQL Persistence Helpers (Sole Source of Truth Across Instances)
 // ============================================================================
 
+function authorizePaymentSessionRequest(
+  req: express.Request,
+  session: PersistedPaymentSession
+): { ok: true } | { ok: false; status: number; error: string } {
+  const { payload: auth, viaCookie } = resolveAuthFromRequest(req, "any");
+  if ((viaCookie || req.headers.origin) && !passesCsrfCheck(req)) {
+    return { ok: false, status: 403, error: "Invalid request origin." };
+  }
+  if (auth?.role === "admin") {
+    return { ok: true };
+  }
+  if (session.userId) {
+    if (auth?.role === "customer" && auth.sub === session.userId) {
+      return { ok: true };
+    }
+    if (!auth) {
+      return { ok: false, status: 401, error: "Customer authentication required." };
+    }
+    return { ok: false, status: 403, error: "You do not have permission to access this payment session." };
+  }
+  if (session.guestTokenHash) {
+    const guestToken = extractGuestOrderToken(req);
+    if (!guestToken) {
+      return { ok: false, status: 401, error: "Guest checkout token is required." };
+    }
+    if (!verifyGuestOrderTokenHash(guestToken, session.guestTokenHash)) {
+      return { ok: false, status: 403, error: "Invalid guest checkout token." };
+    }
+    return { ok: true };
+  }
+  return { ok: false, status: 403, error: "Unauthorized payment session access." };
+}
+
 async function saveSessionToPg(session: PersistedPaymentSession): Promise<void> {
   const pool = await ensurePgSchema();
   await pool.query(
     `INSERT INTO payment_sessions (
-      order_id, local_order_id, user_id, bill_number, amount, amount_in_paise,
+      order_id, local_order_id, user_id, guest_token_hash, bill_number, amount, amount_in_paise,
       currency, currency_symbol, brand_name, payment_channel, delivery_method,
       customer_json, items_json, razorpay_me_url, payment_link_id, payment_link_url,
       upi_intent_url, auto_amount_mode, gateway_confirmed, verification_status,
       submitted_reference, razorpay_payment_id, razorpay_signature, verification_source,
       confirmed_at, base_url, dispatch_result, updated_at
     ) VALUES (
-      $1, $2, $3, $4, $5, $6,
-      $7, $8, $9, $10, $11,
-      $12::jsonb, $13::jsonb, $14, $15, $16,
-      $17, $18, $19, $20,
-      $21, $22, $23, $24,
-      $25, $26, $27::jsonb, NOW()
+      $1, $2, $3, $4, $5, $6, $7,
+      $8, $9, $10, $11, $12,
+      $13::jsonb, $14::jsonb, $15, $16, $17,
+      $18, $19, $20, $21,
+      $22, $23, $24, $25,
+      $26, $27, $28::jsonb, NOW()
     )
     ON CONFLICT (order_id) DO UPDATE SET
       user_id = COALESCE(payment_sessions.user_id, EXCLUDED.user_id),
+      guest_token_hash = COALESCE(payment_sessions.guest_token_hash, EXCLUDED.guest_token_hash),
       gateway_confirmed = payment_sessions.gateway_confirmed OR EXCLUDED.gateway_confirmed,
       verification_status = CASE
         WHEN payment_sessions.gateway_confirmed THEN payment_sessions.verification_status
@@ -220,6 +266,7 @@ async function saveSessionToPg(session: PersistedPaymentSession): Promise<void> 
       session.orderId,
       session.localOrderId,
       session.userId || null,
+      session.guestTokenHash || null,
       session.billNumber,
       session.amount,
       session.amountInPaise,
@@ -532,7 +579,6 @@ export function registerRazorpayRoutes(app: express.Application) {
       }
 
       const {
-        amount,
         currency = "INR",
         receipt,
         paymentChannel = "upi",
@@ -555,75 +601,91 @@ export function registerRazorpayRoutes(app: express.Application) {
         itemsCount?: number;
       };
 
+      if (req.headers.origin && !passesCsrfCheck(req)) {
+        return res.status(403).json({ error: "Invalid request origin." });
+      }
+
       const normalizedCurrency = String(currency || "INR").trim().toUpperCase();
       if (normalizedCurrency !== "INR") {
         return res.status(400).json({ error: "Unsupported payment currency." });
       }
 
-      const numericAmount = Number(amount);
-      if (!Number.isFinite(numericAmount) || numericAmount <= 0) {
-        return res.status(400).json({ error: "Invalid payment amount." });
+      const normalizedDeliveryMethod: "pickup" | "delivery" =
+        deliveryMethod === "pickup" ? "pickup" : "delivery";
+
+      const cleanCustomerName = String(customer?.name || "").trim();
+      const cleanCustomerEmail = String(customer?.email || "").trim();
+      const cleanCustomerPhone = String(customer?.phone || "").trim();
+      const cleanCustomerAddress = String(customer?.address || "").trim();
+
+      if (!cleanCustomerName || normalizePhoneDigits(cleanCustomerPhone).length < 7) {
+        return res.status(400).json({
+          error: "Customer full name and valid phone number are required before starting payment.",
+        });
+      }
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanCustomerEmail)) {
+        return res.status(400).json({
+          error: "A valid email address is required before starting payment.",
+        });
+      }
+      if (normalizedDeliveryMethod === "delivery" && !cleanCustomerAddress) {
+        return res.status(400).json({
+          error: "Delivery address is required for home delivery orders.",
+        });
       }
 
-      const amountInPaise = Math.round(numericAmount * 100);
+      const safeItems = Array.isArray(items) ? items.slice(0, 50) : [];
+      if (safeItems.length === 0) {
+        return res.status(400).json({
+          error: "At least one cart item is required to initialize payment.",
+        });
+      }
+
+      // Strictly compute canonical pricing & validate product IDs, availability, sizes & stock in PostgreSQL
+      const pool = await ensurePgSchema();
+      const client = await pool.connect();
+      let pricing;
+      try {
+        await client.query("BEGIN");
+        pricing = await validateAndPriceOrderItemsTx(
+          client,
+          safeItems,
+          normalizedDeliveryMethod,
+          { deductStock: false }
+        );
+        await client.query("COMMIT");
+      } catch (valErr) {
+        await client.query("ROLLBACK").catch(() => {});
+        throw valErr;
+      } finally {
+        client.release();
+      }
+
+      const numericAmount = pricing.totalAmount;
+      const amountInPaise = pricing.totalAmountInPaise;
       if (amountInPaise < 100) {
         return res.status(400).json({
           error: "Minimum order amount is 100 paise (Rs. 1.00).",
         });
       }
 
-      // Validate catalog stock availability & price consistency against PostgreSQL before creating payment order
-      const pool = await ensurePgSchema();
-      const safeItems = Array.isArray(items) ? items.slice(0, 50) : [];
-      if (safeItems.length > 0) {
-        const qtyByProduct = new Map<string, number>();
-        for (const item of safeItems) {
-          const productId = String(item?.productId || "").trim();
-          const qty = Math.floor(Number(item?.quantity || 0));
-          if (!productId || !Number.isFinite(qty) || qty <= 0) {
-            return res.status(400).json({ error: "Invalid cart item or quantity." });
-          }
-          qtyByProduct.set(productId, (qtyByProduct.get(productId) || 0) + qty);
-        }
-
-        const prodIds = Array.from(qtyByProduct.keys());
-        const prodRows = await pool.query(
-          "SELECT id, name, price, stock_count, is_available FROM products WHERE id = ANY($1::text[])",
-          [prodIds]
-        );
-        const prodMap = new Map<string, any>(prodRows.rows.map((r) => [String(r.id), r]));
-
-        let expectedCatalogSubtotal = 0;
-
-        for (const [productId, totalQty] of qtyByProduct.entries()) {
-          const prod = prodMap.get(productId);
-          if (!prod) {
-            return res.status(409).json({
-              error: `Product "${productId}" does not exist or is no longer available.`,
-            });
-          }
-          const available = Number(prod.stock_count ?? 0);
-          if (!prod.is_available || available < totalQty) {
-            return res.status(409).json({
-              error: `Insufficient stock for "${prod.name}". Only ${available} unit(s) remaining.`,
-            });
-          }
-          expectedCatalogSubtotal += Number(prod.price) * totalQty;
-        }
-
-        const deliveryFee = deliveryMethod === "delivery" ? 100 : 0;
-        const expectedTotalPaise = Math.round((expectedCatalogSubtotal + deliveryFee) * 100);
-        if (expectedTotalPaise !== amountInPaise) {
-          return res.status(400).json({
-            error: "Cart total mismatch with current catalog pricing. Please refresh your bag.",
-          });
-        }
-      }
+      const canonicalItems: PdfOrderItem[] = pricing.items.map((item) => ({
+        productId: item.productId,
+        productName: item.productName,
+        size: item.size,
+        color: item.color,
+        price: item.price,
+        quantity: item.quantity,
+      }));
 
       const receiptId = receipt || `rcpt_td_${Date.now()}`;
       const billNumber = generateBillNumber(receiptId);
-      const localOrderId = `ORD-${Math.floor(100000 + Math.random() * 900000)}`;
+      const localOrderId = `ORD-${crypto.randomBytes(4).toString("hex").toUpperCase()}`;
       const userId = resolveCustomerUserId(req);
+      const guestOrderToken = !userId ? generateGuestOrderToken() : undefined;
+      const guestTokenHash = guestOrderToken
+        ? hashGuestOrderToken(guestOrderToken)
+        : undefined;
       const { keyId, keySecret, configured } = getRazorpayCredentials();
       const razorpayMeUrl = getRazorpayMeUrl();
       const razorpayHandle = getRazorpayHandle(razorpayMeUrl);
@@ -748,6 +810,7 @@ export function registerRazorpayRoutes(app: express.Application) {
         orderId,
         localOrderId,
         userId,
+        guestTokenHash,
         billNumber,
         amount: numericAmount,
         amountInPaise,
@@ -755,14 +818,15 @@ export function registerRazorpayRoutes(app: express.Application) {
         currencySymbol,
         brandName,
         paymentChannel,
-        deliveryMethod,
+        deliveryMethod: normalizedDeliveryMethod,
         customer: {
-          name: customer?.name || "",
-          email: customer?.email || "",
-          phone: customer?.phone || "",
-          address: customer?.address,
+          name: cleanCustomerName,
+          email: cleanCustomerEmail,
+          phone: cleanCustomerPhone,
+          address:
+            normalizedDeliveryMethod === "delivery" ? cleanCustomerAddress : undefined,
         },
-        items: safeItems,
+        items: canonicalItems,
         razorpayMeUrl,
         paymentLinkId,
         paymentLinkUrl,
@@ -794,6 +858,8 @@ export function registerRazorpayRoutes(app: express.Application) {
         receipt: receiptId,
         billNumber,
         paymentChannel,
+        isGuest: !userId,
+        ...(guestOrderToken ? { guestOrderToken } : {}),
       });
     } catch (err: any) {
       const mapped = mapRazorpaySdkError(err);
@@ -850,11 +916,14 @@ export function registerRazorpayRoutes(app: express.Application) {
       });
 
       const billNumber = generateBillNumber(receiptId);
-      const localOrderId = `ORD-${Math.floor(100000 + Math.random() * 900000)}`;
+      const localOrderId = `ORD-${crypto.randomBytes(4).toString("hex").toUpperCase()}`;
+      const userId = resolveCustomerUserId(req);
+      const guestOrderToken = !userId ? generateGuestOrderToken() : undefined;
       await saveSessionToPg({
         orderId: String(order.id),
         localOrderId,
-        userId: resolveCustomerUserId(req),
+        userId,
+        guestTokenHash: guestOrderToken ? hashGuestOrderToken(guestOrderToken) : undefined,
         billNumber,
         amount: amountInPaise / 100,
         amountInPaise,
@@ -879,6 +948,7 @@ export function registerRazorpayRoutes(app: express.Application) {
         currency: order.currency,
         receipt: order.receipt,
         key_id: keyId,
+        ...(guestOrderToken ? { guestOrderToken } : {}),
       });
     } catch (err: any) {
       const mapped = mapRazorpaySdkError(err);
@@ -1032,6 +1102,16 @@ export function registerRazorpayRoutes(app: express.Application) {
       let session = await getSessionFromPg(orderId);
       if (!session) {
         return res.status(404).json({ exists: false, gatewayConfirmed: false });
+      }
+
+      const authz = authorizePaymentSessionRequest(req, session);
+      if (!authz.ok) {
+        const denied = authz as { ok: false; status: number; error: string };
+        return res.status(denied.status).json({
+          exists: true,
+          gatewayConfirmed: false,
+          error: denied.error,
+        });
       }
 
       const baseUrl = getPublicBaseUrl(req);
@@ -1420,6 +1500,16 @@ export function registerRazorpayRoutes(app: express.Application) {
           verified: false,
           gatewayConfirmed: false,
           error: "Payment session not found. Please restart checkout.",
+        });
+      }
+
+      const authz = authorizePaymentSessionRequest(req, session);
+      if (!authz.ok) {
+        const denied = authz as { ok: false; status: number; error: string };
+        return res.status(denied.status).json({
+          verified: false,
+          gatewayConfirmed: false,
+          error: denied.error,
         });
       }
 
