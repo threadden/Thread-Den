@@ -75,6 +75,8 @@ import {
   hasAdminToken,
   hasCustomerToken,
   restoreAuthSession,
+  restoreGuestOrderSession,
+  revokeGuestOrderAccess,
   updateUserWishlist,
 } from "./dbClient";
 
@@ -163,6 +165,7 @@ export default function App() {
   const [currentUser, setCurrentUser] = useState<UserProfile | null>(null);
   const [registeredUsers, setRegisteredUsers] = useState<UserProfile[]>([]);
   const [reviews, setReviews] = useState<CustomerReview[]>([]);
+  const [restoredGuestOrders, setRestoredGuestOrders] = useState<Order[]>([]);
 
   // Auth Modal contextual modes (e.g. checkout interception vs manual login)
   const [authModalInitialMode, setAuthModalInitialMode] = useState<"signin" | "signup">("signin");
@@ -174,6 +177,7 @@ export default function App() {
 
   const handleCustomerLogin = (user: UserProfile) => {
     setCurrentUser(user);
+    setRestoredGuestOrders([]);
     if (Array.isArray(user.wishlistProductIds) && user.wishlistProductIds.length > 0) {
       setWishlistProductIds(Array.from(new Set(user.wishlistProductIds)));
     } else if (wishlistProductIds.length > 0) {
@@ -217,17 +221,26 @@ export default function App() {
       })
       .catch(console.error);
 
-    // 2. Restore authenticated customer & admin sessions from HTTP-only cookies
+    // 2. Restore authenticated customer, admin, and HttpOnly guest sessions from cookies
     restoreAuthSession()
       .then((session) => {
         if (session.customer) {
           setCurrentUser(session.customer);
+          setRestoredGuestOrders([]);
           if (
             Array.isArray(session.customer.wishlistProductIds) &&
             session.customer.wishlistProductIds.length > 0
           ) {
             setWishlistProductIds(Array.from(new Set(session.customer.wishlistProductIds)));
           }
+        } else {
+          restoreGuestOrderSession()
+            .then((guestOrders) => {
+              if (guestOrders.length > 0) {
+                setRestoredGuestOrders(guestOrders);
+              }
+            })
+            .catch(() => {});
         }
         if (session.isAdmin) {
           setIsAdminAuthenticated(true);
@@ -908,8 +921,8 @@ export default function App() {
       createdAt?: string;
       status?: Order["status"];
     },
-    options?: { idempotencyKey?: string; guestToken?: string }
-  ): Promise<{ order: Order; guestOrderToken?: string }> => {
+    options?: { idempotencyKey?: string }
+  ): Promise<{ order: Order }> => {
     const draftId = orderData.id || `ORD-${Math.floor(100000 + Math.random() * 900000)}`;
     const draftOrder: Order = {
       ...orderData,
@@ -929,19 +942,19 @@ export default function App() {
     const isCustomerCheckout = Boolean(currentUser || hasCustomerToken());
 
     let persistedOrder: Order;
-    let mintedGuestToken: string | undefined = options?.guestToken;
 
     if (isCustomerCheckout) {
       persistedOrder = await saveOrderDoc(draftOrder, {
         idempotencyKey: options?.idempotencyKey,
       });
     } else {
-      const guestResult = await saveGuestOrderDoc(draftOrder, {
+      persistedOrder = await saveGuestOrderDoc(draftOrder, {
         idempotencyKey: options?.idempotencyKey || createCheckoutIdempotencyKey(),
-        guestToken: options?.guestToken,
       });
-      persistedOrder = guestResult.order;
-      mintedGuestToken = guestResult.guestOrderToken || mintedGuestToken;
+      setRestoredGuestOrders((prev) => {
+        const filtered = prev.filter((o) => o.id !== persistedOrder.id);
+        return [persistedOrder, ...filtered].slice(0, 8);
+      });
     }
 
     // Only keep orders in client App state for signed-in users or active admin
@@ -990,7 +1003,22 @@ export default function App() {
       ...prev,
     ]);
 
-    return { order: persistedOrder, guestOrderToken: mintedGuestToken };
+    return { order: persistedOrder };
+  };
+
+  const handleGuestOrderRecovered = (recoveredOrder: Order, clearCart = false) => {
+    setRestoredGuestOrders((prev) => {
+      const filtered = prev.filter((o) => o.id !== recoveredOrder.id);
+      return [recoveredOrder, ...filtered].slice(0, 8);
+    });
+    if (clearCart) {
+      setCart([]);
+    }
+  };
+
+  const handleRevokeGuestOrder = async (orderId: string) => {
+    await revokeGuestOrderAccess(orderId);
+    setRestoredGuestOrders((prev) => prev.filter((o) => o.id !== orderId));
   };
 
   // Record customer details into user profile in PostgreSQL when clicking Buy Now
@@ -1041,6 +1069,9 @@ export default function App() {
   // Persist WhatsApp / SMS / Email / Bill dispatch results onto an order (authenticated sessions only; guests persist via /api/notifications/order-dispatch)
   const handleUpdateOrderDispatch = (orderId: string, dispatchStatus: Order["dispatchStatus"]) => {
     if (!dispatchStatus) return;
+    setRestoredGuestOrders((prev) =>
+      prev.map((o) => (o.id === orderId ? { ...o, dispatchStatus } : o))
+    );
     if (!hasAdminToken() && !hasCustomerToken()) return;
     setOrders((prevOrders) =>
       prevOrders.map((o) => {
@@ -1688,6 +1719,9 @@ export default function App() {
             onRecordCustomerDetails={handleRecordCustomerDetails}
             theme={theme}
             currentUser={currentUser}
+            restoredGuestOrders={restoredGuestOrders}
+            onGuestOrderRecovered={handleGuestOrderRecovered}
+            onRevokeGuestOrder={handleRevokeGuestOrder}
             onOpenAccountModal={() => {
               if (currentUser) {
                 setIsAccountOpen(true);

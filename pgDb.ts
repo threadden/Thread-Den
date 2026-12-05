@@ -1,5 +1,5 @@
 import crypto from "node:crypto";
-import type { Request } from "express";
+import type { Request, Response } from "express";
 import bcrypt from "bcryptjs";
 import { Pool, type PoolConfig } from "pg";
 
@@ -678,6 +678,150 @@ export function verifyGuestOrderTokenHash(rawToken: string, storedHash: string):
   return bufA.length === bufB.length && crypto.timingSafeEqual(bufA, bufB);
 }
 
+export const GUEST_ACCESS_COOKIE = "td_guest_access";
+
+export interface GuestAccessCookieEntry {
+  id: string;
+  t: string;
+  exp: number;
+}
+
+function isHttpsCookieRequest(req: Request): boolean {
+  const fwdProto = String(req.headers["x-forwarded-proto"] || "").toLowerCase();
+  return req.secure || fwdProto.includes("https");
+}
+
+function getGuestCookieCipherKey(): Buffer | null {
+  const secret = process.env.SESSION_SECRET?.trim();
+  if (!secret) return null;
+  return crypto
+    .createHash("sha256")
+    .update(`td_guest_access_v1:${secret}`, "utf8")
+    .digest();
+}
+
+function encryptGuestAccessEntries(entries: GuestAccessCookieEntry[]): string | null {
+  const key = getGuestCookieCipherKey();
+  if (!key) return null;
+  const payload = JSON.stringify({ entries: entries.slice(0, 8) });
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv("aes-256-gcm", key, iv);
+  const encrypted = Buffer.concat([cipher.update(payload, "utf8"), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return `${iv.toString("base64url")}.${tag.toString("base64url")}.${encrypted.toString("base64url")}`;
+}
+
+function decryptGuestAccessEntries(rawVal?: string): GuestAccessCookieEntry[] {
+  if (!rawVal || !rawVal.trim()) return [];
+  const key = getGuestCookieCipherKey();
+  if (!key) return [];
+  const parts = rawVal.trim().split(".");
+  if (parts.length !== 3) return [];
+  try {
+    const [ivB64, tagB64, dataB64] = parts;
+    const iv = Buffer.from(ivB64, "base64url");
+    const tag = Buffer.from(tagB64, "base64url");
+    const data = Buffer.from(dataB64, "base64url");
+    if (iv.length !== 12 || tag.length !== 16 || data.length === 0) return [];
+    const decipher = crypto.createDecipheriv("aes-256-gcm", key, iv);
+    decipher.setAuthTag(tag);
+    const decrypted = Buffer.concat([decipher.update(data), decipher.final()]).toString("utf8");
+    const parsed = JSON.parse(decrypted) as { entries?: unknown[] };
+    if (!Array.isArray(parsed?.entries)) return [];
+    const now = Date.now();
+    const out: GuestAccessCookieEntry[] = [];
+    for (const item of parsed.entries) {
+      if (!item || typeof item !== "object") continue;
+      const obj = item as Record<string, unknown>;
+      const id = typeof obj.id === "string" ? obj.id.trim() : "";
+      const t = typeof obj.t === "string" ? obj.t.trim() : "";
+      const exp = typeof obj.exp === "number" ? obj.exp : Number(obj.exp || 0);
+      if (id && t && Number.isFinite(exp) && exp > now) {
+        out.push({ id, t, exp });
+      }
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+export function readGuestAccessEntriesFromRequest(req: Request): GuestAccessCookieEntry[] {
+  const cookies = parseCookies(req.headers.cookie);
+  return decryptGuestAccessEntries(cookies[GUEST_ACCESS_COOKIE]);
+}
+
+function writeGuestAccessCookieEntries(
+  req: Request,
+  res: Response,
+  entries: GuestAccessCookieEntry[]
+): void {
+  const isHttps = isHttpsCookieRequest(req);
+  if (entries.length === 0) {
+    const clearAttrs = [
+      `${GUEST_ACCESS_COOKIE}=`,
+      "Path=/",
+      "Max-Age=0",
+      "Expires=Thu, 01 Jan 1970 00:00:00 GMT",
+      "HttpOnly",
+      ...(isHttps ? ["Secure", "SameSite=None", "Partitioned"] : ["SameSite=Lax"]),
+    ];
+    res.append("Set-Cookie", clearAttrs.join("; "));
+    return;
+  }
+
+  const sealed = encryptGuestAccessEntries(entries);
+  if (!sealed) return;
+  const maxAge = GUEST_ORDER_TOKEN_TTL_DAYS * 86400;
+  const attrs = [
+    `${GUEST_ACCESS_COOKIE}=${encodeURIComponent(sealed)}`,
+    "Path=/",
+    `Max-Age=${maxAge}`,
+    "HttpOnly",
+    ...(isHttps ? ["Secure", "SameSite=None", "Partitioned"] : ["SameSite=Lax"]),
+  ];
+  res.append("Set-Cookie", attrs.join("; "));
+}
+
+export function upsertGuestAccessCookie(
+  req: Request,
+  res: Response,
+  updates: Array<{ id: string; token: string; expMs?: number }>
+): void {
+  const validUpdates = updates
+    .map((u) => ({
+      id: String(u.id || "").trim(),
+      t: String(u.token || "").trim(),
+      exp:
+        u.expMs && Number.isFinite(u.expMs)
+          ? u.expMs
+          : Date.now() + GUEST_ORDER_TOKEN_TTL_DAYS * 86400_000,
+    }))
+    .filter((u) => u.id && u.t && u.exp > Date.now());
+
+  if (validUpdates.length === 0) return;
+
+  const existing = readGuestAccessEntriesFromRequest(req);
+  const updateIds = new Set(validUpdates.map((u) => u.id));
+  const merged = [
+    ...validUpdates,
+    ...existing.filter((e) => !updateIds.has(e.id)),
+  ].slice(0, 8);
+  writeGuestAccessCookieEntries(req, res, merged);
+}
+
+export function removeGuestAccessCookieEntries(
+  req: Request,
+  res: Response,
+  idsToRemove: string[]
+): void {
+  const removeSet = new Set(idsToRemove.map((id) => String(id || "").trim()).filter(Boolean));
+  if (removeSet.size === 0) return;
+  const existing = readGuestAccessEntriesFromRequest(req);
+  const filtered = existing.filter((e) => !removeSet.has(e.id));
+  writeGuestAccessCookieEntries(req, res, filtered);
+}
+
 export function extractGuestOrderToken(req: Request): string | null {
   const directHeader = req.headers["x-guest-order-token"];
   if (typeof directHeader === "string" && directHeader.trim()) {
@@ -692,6 +836,37 @@ export function extractGuestOrderToken(req: Request): string | null {
     if (token) return token;
   }
   return null;
+}
+
+export function resolveGuestTokenFromRequest(
+  req: Request,
+  targetIds?: string | string[]
+): { token: string | null; viaCookie: boolean } {
+  const headerToken = extractGuestOrderToken(req);
+  if (headerToken) {
+    return { token: headerToken, viaCookie: false };
+  }
+
+  const entries = readGuestAccessEntriesFromRequest(req);
+  if (entries.length === 0) {
+    return { token: null, viaCookie: false };
+  }
+
+  const idList = Array.isArray(targetIds)
+    ? targetIds.map((id) => String(id || "").trim()).filter(Boolean)
+    : targetIds
+    ? [String(targetIds).trim()].filter(Boolean)
+    : [];
+
+  if (idList.length > 0) {
+    const match = entries.find((e) => idList.includes(e.id));
+    if (match) {
+      return { token: match.t, viaCookie: true };
+    }
+    return { token: null, viaCookie: false };
+  }
+
+  return { token: null, viaCookie: false };
 }
 
 export type GuestOrderAuthResult =

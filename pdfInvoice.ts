@@ -6,11 +6,11 @@ import path from "node:path";
 import {
   authorizeGuestOrderAccess,
   ensurePgSchema,
-  extractGuestOrderToken,
   getSessionSecret,
   isPostgresConfigured,
   passesCsrfCheck,
   resolveAuthFromRequest,
+  resolveGuestTokenFromRequest,
   SessionSecretMissingError,
 } from "./pgDb";
 
@@ -815,7 +815,13 @@ export function registerBillPdfRoutes(app: express.Application) {
       }
 
       const pool = await ensurePgSchema();
-      const guestToken = !auth ? extractGuestOrderToken(req) : null;
+      const guestResolved = !auth
+        ? resolveGuestTokenFromRequest(req, targetOrderId)
+        : { token: null, viaCookie: false };
+      if (guestResolved.viaCookie && !passesCsrfCheck(req)) {
+        return res.status(403).json({ error: "Invalid request origin." });
+      }
+      const guestToken = guestResolved.token;
       let ordRow: any;
 
       if (auth?.role === "admin") {

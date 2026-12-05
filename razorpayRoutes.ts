@@ -5,13 +5,14 @@ import QRCode from "qrcode";
 import { getPublicBaseUrl, PdfOrderItem } from "./pdfInvoice";
 import {
   ensurePgSchema,
-  extractGuestOrderToken,
   generateGuestOrderToken,
   hashGuestOrderToken,
   isPostgresConfigured,
   parseCookies,
   passesCsrfCheck,
   resolveAuthFromRequest,
+  resolveGuestTokenFromRequest,
+  upsertGuestAccessCookie,
   verifyAuthToken,
   verifyGuestOrderTokenHash,
 } from "./pgDb";
@@ -215,7 +216,13 @@ function authorizePaymentSessionRequest(
     return { ok: false, status: 403, error: "You do not have permission to access this payment session." };
   }
   if (session.guestTokenHash) {
-    const guestToken = extractGuestOrderToken(req);
+    const { token: guestToken, viaCookie: guestViaCookie } = resolveGuestTokenFromRequest(req, [
+      session.orderId,
+      session.localOrderId,
+    ]);
+    if (guestViaCookie && !passesCsrfCheck(req)) {
+      return { ok: false, status: 403, error: "Invalid request origin." };
+    }
     if (!guestToken) {
       return { ok: false, status: 401, error: "Guest checkout token is required." };
     }
@@ -840,6 +847,13 @@ export function registerRazorpayRoutes(app: express.Application) {
 
       await saveSessionToPg(newSession);
 
+      if (guestOrderToken) {
+        upsertGuestAccessCookie(req, res, [
+          { id: orderId, token: guestOrderToken },
+          { id: localOrderId, token: guestOrderToken },
+        ]);
+      }
+
       return res.json({
         mode,
         autoAmountMode,
@@ -942,6 +956,13 @@ export function registerRazorpayRoutes(app: express.Application) {
         baseUrl: getPublicBaseUrl(req),
       });
 
+      if (guestOrderToken) {
+        upsertGuestAccessCookie(req, res, [
+          { id: String(order.id), token: guestOrderToken },
+          { id: localOrderId, token: guestOrderToken },
+        ]);
+      }
+
       return res.json({
         order_id: order.id,
         amount: order.amount,
@@ -1005,6 +1026,16 @@ export function registerRazorpayRoutes(app: express.Application) {
           success: false,
           verified: false,
           error: "Checkout payment session not found.",
+        });
+      }
+
+      const authz = authorizePaymentSessionRequest(req, session);
+      if (!authz.ok) {
+        const denied = authz as { ok: false; status: number; error: string };
+        return res.status(denied.status).json({
+          success: false,
+          verified: false,
+          error: denied.error,
         });
       }
 

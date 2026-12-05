@@ -9,10 +9,10 @@ import {
 import {
   authorizeGuestOrderAccess,
   ensurePgSchema,
-  extractGuestOrderToken,
   isPostgresConfigured,
   passesCsrfCheck,
   resolveAuthFromRequest,
+  resolveGuestTokenFromRequest,
   type AuthTokenPayload,
 } from "./pgDb";
 import { processOutboxJobForOrder } from "./fulfillmentOutbox";
@@ -2067,7 +2067,13 @@ export function registerNotificationRoutes(app: express.Application) {
       }
 
       const pool = await ensurePgSchema();
-      const guestToken = !auth ? extractGuestOrderToken(req) : null;
+      const guestResolved = !auth
+        ? resolveGuestTokenFromRequest(req, orderId)
+        : { token: null, viaCookie: false };
+      if (guestResolved.viaCookie && !passesCsrfCheck(req)) {
+        return res.status(403).json({ error: "Invalid request origin." });
+      }
+      const guestToken = guestResolved.token;
       let ordRow: any;
       let actorLabel = auth?.role || "guest";
 
@@ -2284,7 +2290,13 @@ export function registerNotificationRoutes(app: express.Application) {
       }
 
       const pool = await ensurePgSchema();
-      const guestToken = !auth ? extractGuestOrderToken(req) : null;
+      const guestResolved = !auth
+        ? resolveGuestTokenFromRequest(req, orderId)
+        : { token: null, viaCookie: false };
+      if (guestResolved.viaCookie && !passesCsrfCheck(req)) {
+        return res.status(403).json({ error: "Invalid request origin." });
+      }
+      const guestToken = guestResolved.token;
       let ordRow: any;
       let actorLabel = auth?.role || "guest";
 

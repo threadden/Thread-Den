@@ -284,6 +284,187 @@ export async function validateAndPriceOrderItemsTx(
   };
 }
 
+function normalizeComparableItemMap(
+  rawItems: Array<{
+    productId?: unknown;
+    quantity?: unknown;
+    size?: unknown;
+    color?: unknown;
+  }>
+): Map<string, number> {
+  const map = new Map<string, number>();
+  for (const raw of rawItems || []) {
+    const productId = String(raw?.productId || "").trim();
+    const size = String(raw?.size || "Free Size").trim().toLowerCase();
+    const color = (String(raw?.color || "Standard").trim() || "Standard").toLowerCase();
+    const qty = Math.floor(Number(raw?.quantity || 0));
+    if (!productId || !Number.isFinite(qty) || qty <= 0) continue;
+    const key = `${productId}::${size}::${color}`;
+    map.set(key, (map.get(key) || 0) + qty);
+  }
+  return map;
+}
+
+function normalizedPhoneCompareKey(phone?: string): string {
+  const digits = String(phone || "").replace(/[^0-9]/g, "");
+  return digits.length > 10 ? digits.slice(-10) : digits;
+}
+
+function normalizeWhitespaceLower(val?: string | null): string {
+  return String(val || "")
+    .trim()
+    .replace(/\s+/g, " ")
+    .toLowerCase();
+}
+
+export function verifyOrderItemsAndDeliveryMatch(
+  submittedItems: Array<{
+    productId?: unknown;
+    quantity?: unknown;
+    size?: unknown;
+    color?: unknown;
+  }>,
+  submittedDeliveryMethod: "pickup" | "delivery",
+  expectedItems: Array<{
+    productId?: unknown;
+    quantity?: unknown;
+    size?: unknown;
+    color?: unknown;
+  }>,
+  expectedDeliveryMethod: string
+): void {
+  const normalizedExpectedDelivery: "pickup" | "delivery" =
+    expectedDeliveryMethod === "pickup" ? "pickup" : "delivery";
+  if (submittedDeliveryMethod !== normalizedExpectedDelivery) {
+    throw new OrderValidationError(
+      "Order delivery method does not match the original payment session."
+    );
+  }
+
+  const submittedMap = normalizeComparableItemMap(submittedItems);
+  const expectedMap = normalizeComparableItemMap(expectedItems);
+
+  if (submittedMap.size !== expectedMap.size) {
+    throw new OrderValidationError(
+      "Order items do not match the original payment session."
+    );
+  }
+
+  for (const [key, expectedQty] of expectedMap.entries()) {
+    if (submittedMap.get(key) !== expectedQty) {
+      throw new OrderValidationError(
+        "Order item quantities, sizes, colors, or products do not match the original payment session."
+      );
+    }
+  }
+}
+
+export function verifyOrderMatchesPaymentSession(params: {
+  sessionRow: any;
+  pricingItems: CanonicalOrderItem[];
+  pricingTotalAmountInPaise: number;
+  deliveryMethod: "pickup" | "delivery";
+  customerName?: string;
+  customerPhone?: string;
+  customerEmail?: string;
+  customerAddress?: string;
+  currency?: string;
+  razorpaySignature?: string;
+}): void {
+  const { sessionRow, pricingItems, pricingTotalAmountInPaise, deliveryMethod } = params;
+
+  const sessionCurrency = String(sessionRow.currency || "INR").trim().toUpperCase();
+  const submittedCurrency = String(params.currency || "INR").trim().toUpperCase();
+  if (submittedCurrency !== sessionCurrency) {
+    throw new OrderValidationError(
+      "Order currency does not match the verified payment session currency."
+    );
+  }
+
+  if (Number(sessionRow.amount_in_paise) !== pricingTotalAmountInPaise) {
+    throw new OrderValidationError(
+      "Order total does not match verified payment session amount."
+    );
+  }
+
+  const sessionItems = Array.isArray(sessionRow.items_json) ? sessionRow.items_json : [];
+  if (sessionItems.length > 0) {
+    verifyOrderItemsAndDeliveryMatch(
+      pricingItems,
+      deliveryMethod,
+      sessionItems,
+      String(sessionRow.delivery_method || "delivery")
+    );
+  } else if (
+    sessionRow.delivery_method &&
+    (sessionRow.delivery_method === "pickup" ? "pickup" : "delivery") !== deliveryMethod
+  ) {
+    throw new OrderValidationError(
+      "Order delivery method does not match the original payment session."
+    );
+  }
+
+  if (
+    params.razorpaySignature &&
+    sessionRow.razorpay_signature &&
+    String(params.razorpaySignature).trim() !== String(sessionRow.razorpay_signature).trim()
+  ) {
+    throw new OrderValidationError(
+      "Razorpay signature does not match the verified payment session."
+    );
+  }
+
+  const customerObj =
+    sessionRow.customer_json && typeof sessionRow.customer_json === "object"
+      ? sessionRow.customer_json
+      : {};
+
+  if (customerObj.email && params.customerEmail !== undefined) {
+    if (
+      normalizeWhitespaceLower(customerObj.email) !==
+      normalizeWhitespaceLower(params.customerEmail)
+    ) {
+      throw new OrderValidationError(
+        "Customer email does not match the original payment session."
+      );
+    }
+  }
+
+  if (customerObj.phone && normalizedPhoneCompareKey(customerObj.phone).length >= 7 && params.customerPhone !== undefined) {
+    if (
+      normalizedPhoneCompareKey(customerObj.phone) !==
+      normalizedPhoneCompareKey(params.customerPhone)
+    ) {
+      throw new OrderValidationError(
+        "Customer phone number does not match the original payment session."
+      );
+    }
+  }
+
+  if (customerObj.name && params.customerName !== undefined) {
+    if (
+      normalizeWhitespaceLower(customerObj.name) !==
+      normalizeWhitespaceLower(params.customerName)
+    ) {
+      throw new OrderValidationError(
+        "Customer name does not match the original payment session."
+      );
+    }
+  }
+
+  if (deliveryMethod === "delivery" && customerObj.address) {
+    if (
+      !params.customerAddress ||
+      normalizeWhitespaceLower(customerObj.address) !==
+        normalizeWhitespaceLower(params.customerAddress)
+    ) {
+      throw new OrderValidationError(
+        "Delivery address does not match the original payment session."
+      );
+    }
+  }
+}
+
 /**
  * Validate and deduct inventory stock atomically in deterministic product-ID order
  * to avoid row lock deadlocks under concurrent checkouts.

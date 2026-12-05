@@ -44,10 +44,10 @@ import {
   GeneratedOrderPdfResult,
 } from "../utils/generateOrderPDF";
 import {
+  ApiRequestError,
   createCheckoutIdempotencyKey,
   getAuthHeaders,
-  getGuestOrderHeaders,
-  setGuestOrderToken,
+  recoverGuestOrder,
 } from "../dbClient";
 
 declare global {
@@ -89,12 +89,15 @@ interface CartSidebarProps {
       razorpayMeUrl?: string;
       userId?: string;
     },
-    options?: { idempotencyKey?: string; guestToken?: string }
-  ) => Promise<{ order: Order; guestOrderToken?: string } | void> | void;
+    options?: { idempotencyKey?: string }
+  ) => Promise<{ order: Order } | void> | void;
   onUpdateOrderDispatch?: (orderId: string, dispatchStatus: OrderDispatchStatus) => void;
   onRecordCustomerDetails?: (details: RecordedCustomerDetails) => void;
   theme: "dark" | "light";
   currentUser?: UserProfile | null;
+  restoredGuestOrders?: Order[];
+  onGuestOrderRecovered?: (order: Order, clearCart?: boolean) => void;
+  onRevokeGuestOrder?: (orderId: string) => Promise<void> | void;
   onOpenAccountModal?: () => void;
   onOpenAuthModal?: (mode: "signin" | "signup") => void;
 }
@@ -126,7 +129,6 @@ interface PendingGatewayOrderState {
   paymentLinkUrl?: string | null;
   upiIntentUrl?: string | null;
   upiQrDataUrl?: string | null;
-  guestOrderToken?: string;
 }
 
 const DEFAULT_RAZORPAY_ME_URL = "https://razorpay.me/@johnraj";
@@ -194,6 +196,9 @@ export default function CartSidebar({
   onRecordCustomerDetails,
   theme,
   currentUser,
+  restoredGuestOrders = [],
+  onGuestOrderRecovered,
+  onRevokeGuestOrder,
   onOpenAccountModal,
   onOpenAuthModal,
 }: CartSidebarProps) {
@@ -241,7 +246,13 @@ export default function CartSidebar({
   const [checkoutIdempotencyKey, setCheckoutIdempotencyKey] = useState<string>(() =>
     createCheckoutIdempotencyKey()
   );
-  const [activeGuestOrderToken, setActiveGuestOrderToken] = useState<string | null>(null);
+  const [showGuestRecoveryForm, setShowGuestRecoveryForm] = useState(false);
+  const [recoveryOrderId, setRecoveryOrderId] = useState("");
+  const [recoveryEmail, setRecoveryEmail] = useState("");
+  const [recoveryPhone, setRecoveryPhone] = useState("");
+  const [isRecoveringGuestOrder, setIsRecoveringGuestOrder] = useState(false);
+  const [guestRecoveryError, setGuestRecoveryError] = useState<string | null>(null);
+  const [revokingOrderId, setRevokingOrderId] = useState<string | null>(null);
 
   // Dispatch Notifications & Sample Bill State
   const [dispatchStatus, setDispatchStatus] = useState<OrderDispatchStatus | null>(null);
@@ -439,8 +450,7 @@ export default function CartSidebar({
   const dispatchOrderNotifications = async (
     completedOrder: Order,
     preGeneratedPdf?: GeneratedOrderPdfResult,
-    forceResend = false,
-    guestOrderTokenOverride?: string
+    forceResend = false
   ) => {
     setIsDispatching(true);
     try {
@@ -458,10 +468,6 @@ export default function CartSidebar({
         credentials: "include",
         headers: {
           ...getAuthHeaders("customer"),
-          ...getGuestOrderHeaders(
-            completedOrder.id,
-            guestOrderTokenOverride || activeGuestOrderToken
-          ),
           "Content-Type": "application/json",
         },
         body: JSON.stringify({
@@ -513,7 +519,6 @@ export default function CartSidebar({
         credentials: "include",
         headers: {
           ...getAuthHeaders("customer"),
-          ...getGuestOrderHeaders(createdOrder.id, activeGuestOrderToken),
           "Content-Type": "application/json",
         },
         body: JSON.stringify({
@@ -568,6 +573,43 @@ export default function CartSidebar({
     }
   };
 
+  const completeConfirmedOrderUi = (
+    persistedOrder: Order,
+    preDispatchedStatus?: OrderDispatchStatus
+  ) => {
+    playPaymentTone(659.25, 0.14);
+    setTimeout(() => playPaymentTone(880.0, 0.3), 100);
+
+    const generatedPdf = generateOrderPDF(persistedOrder, {
+      brandName,
+      currencySymbol,
+    });
+    const confirmedWithPdf: Order = {
+      ...persistedOrder,
+      pdfFilename: persistedOrder.pdfFilename || generatedPdf.filename,
+    };
+    setGeneratedOrderPdf(generatedPdf);
+
+    setCreatedOrder(confirmedWithPdf);
+    setPendingGatewayOrder(null);
+    setIsPaying(false);
+    setPayProgress(100);
+    setIsAtPaymentPortal(false);
+    setCheckoutIdempotencyKey(createCheckoutIdempotencyKey());
+
+    const effectivePreDispatch = preDispatchedStatus || persistedOrder.dispatchStatus;
+    if (effectivePreDispatch) {
+      setDispatchStatus(effectivePreDispatch);
+      setIsDispatching(false);
+      if (onUpdateOrderDispatch) {
+        onUpdateOrderDispatch(confirmedWithPdf.id, effectivePreDispatch);
+      }
+    } else {
+      setIsDispatching(true);
+      void dispatchOrderNotifications(confirmedWithPdf, generatedPdf, false);
+    }
+  };
+
   // Finalize Order strictly AFTER PostgreSQL confirms persistence, then trigger PDF & notifications
   const finalizeCompletedOrder = async (params: {
     orderIdOverride?: string;
@@ -583,7 +625,6 @@ export default function CartSidebar({
     razorpayMeUrl?: string;
     gatewayConfirmedAt?: string;
     preDispatchedStatus?: OrderDispatchStatus;
-    guestOrderToken?: string;
   }) => {
     const orderItems = cart.map((item) => ({
       productId: item.product.id,
@@ -633,14 +674,10 @@ export default function CartSidebar({
       dispatchStatus: params.preDispatchedStatus,
     };
 
-    const guestTokenForSession =
-      params.guestOrderToken || pendingGatewayOrder?.guestOrderToken || undefined;
-
     try {
       const submitResult = await Promise.resolve(
         onSubmitOrder(draftOrder, {
           idempotencyKey: checkoutIdempotencyKey,
-          guestToken: guestTokenForSession,
         })
       );
 
@@ -648,52 +685,31 @@ export default function CartSidebar({
         submitResult && typeof submitResult === "object" && "order" in submitResult
           ? submitResult.order
           : draftOrder;
-      const effectiveGuestToken =
-        (submitResult && typeof submitResult === "object" && "guestOrderToken" in submitResult
-          ? submitResult.guestOrderToken
-          : undefined) || guestTokenForSession;
 
-      if (effectiveGuestToken) {
-        setGuestOrderToken(persistedOrder.id, effectiveGuestToken);
-        setActiveGuestOrderToken(effectiveGuestToken);
-      }
-
-      playPaymentTone(659.25, 0.14);
-      setTimeout(() => playPaymentTone(880.0, 0.3), 100);
-
-      const generatedPdf = generateOrderPDF(persistedOrder, {
-        brandName,
-        currencySymbol,
-      });
-      const confirmedWithPdf: Order = {
-        ...persistedOrder,
-        pdfFilename: persistedOrder.pdfFilename || generatedPdf.filename,
-      };
-      setGeneratedOrderPdf(generatedPdf);
-
-      setCreatedOrder(confirmedWithPdf);
-      setPendingGatewayOrder(null);
-      setIsPaying(false);
-      setPayProgress(100);
-      setIsAtPaymentPortal(false);
-      setCheckoutIdempotencyKey(createCheckoutIdempotencyKey());
-
-      if (params.preDispatchedStatus) {
-        setDispatchStatus(params.preDispatchedStatus);
-        setIsDispatching(false);
-        if (onUpdateOrderDispatch) {
-          onUpdateOrderDispatch(confirmedWithPdf.id, params.preDispatchedStatus);
-        }
-      } else {
-        setIsDispatching(true);
-        void dispatchOrderNotifications(
-          confirmedWithPdf,
-          generatedPdf,
-          false,
-          effectiveGuestToken
-        );
-      }
+      completeConfirmedOrderUi(persistedOrder, params.preDispatchedStatus);
     } catch (persistErr: any) {
+      if (
+        !currentUser &&
+        persistErr instanceof ApiRequestError &&
+        persistErr.duplicatePrevented &&
+        customerEmail.trim() &&
+        customerPhone.trim()
+      ) {
+        try {
+          const recoveredOrder = await recoverGuestOrder({
+            idempotencyKey: checkoutIdempotencyKey,
+            email: customerEmail.trim(),
+            phone: customerPhone.trim(),
+          });
+          if (onGuestOrderRecovered) {
+            onGuestOrderRecovered(recoveredOrder, true);
+          }
+          completeConfirmedOrderUi(recoveredOrder, params.preDispatchedStatus);
+          return;
+        } catch {
+          // Fall through to standard retry error below
+        }
+      }
       console.error("Order persistence failed; retaining cart for retry:", persistErr);
       setIsPaying(false);
       setPayProgress(0);
@@ -748,10 +764,6 @@ export default function CartSidebar({
       if (!createResp.ok || !orderData?.orderId) {
         throw new Error(orderData?.error || "Failed to initialize Razorpay gateway order.");
       }
-      if (orderData.guestOrderToken) {
-        setGuestOrderToken(orderData.orderId, orderData.guestOrderToken);
-        setActiveGuestOrderToken(orderData.guestOrderToken);
-      }
       const nextSession: PendingGatewayOrderState = {
         orderId: orderData.orderId,
         localOrderId: orderData.localOrderId || `ORD-${Math.floor(100000 + Math.random() * 900000)}`,
@@ -765,7 +777,6 @@ export default function CartSidebar({
         paymentLinkUrl: orderData.paymentLinkUrl || null,
         upiIntentUrl: orderData.upiIntentUrl || null,
         upiQrDataUrl: orderData.upiQrDataUrl || null,
-        guestOrderToken: orderData.guestOrderToken || undefined,
       };
       setPendingGatewayOrder(nextSession);
       if (orderData.mode === "live_sdk") {
@@ -807,10 +818,6 @@ export default function CartSidebar({
             credentials: "include",
             headers: {
               ...getAuthHeaders("customer"),
-              ...getGuestOrderHeaders(
-                pendingGatewayOrder.orderId,
-                pendingGatewayOrder.guestOrderToken
-              ),
             },
           }
         );
@@ -835,7 +842,6 @@ export default function CartSidebar({
             razorpayMeUrl: pendingGatewayOrder.razorpayMeUrl,
             gatewayConfirmedAt: data.confirmedAt,
             preDispatchedStatus: data.dispatchStatus,
-            guestOrderToken: pendingGatewayOrder.guestOrderToken,
           });
         }
       } catch {
@@ -895,10 +901,6 @@ export default function CartSidebar({
           credentials: "include",
           headers: {
             ...getAuthHeaders("customer"),
-            ...getGuestOrderHeaders(
-              pendingGatewayOrder.orderId,
-              pendingGatewayOrder.guestOrderToken
-            ),
           },
         }
       );
@@ -922,7 +924,6 @@ export default function CartSidebar({
           razorpayMeUrl: pendingGatewayOrder.razorpayMeUrl,
           gatewayConfirmedAt: data.confirmedAt,
           preDispatchedStatus: data.dispatchStatus,
-          guestOrderToken: pendingGatewayOrder.guestOrderToken,
         });
       } else {
         setPaymentError(
@@ -1085,7 +1086,6 @@ export default function CartSidebar({
                 credentials: "include",
                 headers: {
                   ...getAuthHeaders("customer"),
-                  ...getGuestOrderHeaders(session.orderId, session.guestOrderToken),
                   "Content-Type": "application/json",
                 },
                 body: JSON.stringify({
@@ -1119,7 +1119,6 @@ export default function CartSidebar({
                 razorpayMeUrl: session.paymentLinkUrl || session.razorpayMeUrl,
                 gatewayConfirmedAt: verifyData.verifiedAt,
                 preDispatchedStatus: verifyData.dispatchStatus,
-                guestOrderToken: session.guestOrderToken,
               });
             } catch (verifyErr: any) {
               setIsPaying(false);
@@ -1151,7 +1150,6 @@ export default function CartSidebar({
         credentials: "include",
         headers: {
           ...getAuthHeaders("customer"),
-          ...getGuestOrderHeaders(session.orderId, session.guestOrderToken),
           "Content-Type": "application/json",
         },
         body: JSON.stringify({
@@ -1177,7 +1175,6 @@ export default function CartSidebar({
           billNumber: verifyData.billNumber || generatedBillNo,
           razorpayOrderId: verifyData.razorpay_order_id || session.orderId,
           razorpayMeUrl: verifyData.razorpayMeUrl || session.razorpayMeUrl,
-          guestOrderToken: session.guestOrderToken,
         });
         return;
       }
@@ -1213,7 +1210,6 @@ export default function CartSidebar({
         razorpayMeUrl: verifyData.razorpayMeUrl || session.razorpayMeUrl,
         gatewayConfirmedAt: verifyData.verifiedAt,
         preDispatchedStatus: verifyData.dispatchStatus,
-        guestOrderToken: session.guestOrderToken,
       });
     } catch (err: any) {
       console.error("Payment execution error:", err);
@@ -1340,7 +1336,6 @@ export default function CartSidebar({
           credentials: "include",
           headers: {
             ...getAuthHeaders("customer"),
-            ...getGuestOrderHeaders(createdOrder.id, activeGuestOrderToken),
             "Content-Type": "application/json",
           },
           body: JSON.stringify({
@@ -2670,29 +2665,247 @@ export default function CartSidebar({
             </div>
           ) : cart.length === 0 ? (
             /* ================= STATE 0: EMPTY CART ================= */
-            <div className="text-center py-12 space-y-4 animate-in fade-in duration-200">
-              <div
-                className={`w-12 h-12 rounded-full flex items-center justify-center mx-auto border ${
-                  isDark
-                    ? "bg-zinc-950 border-zinc-800 text-zinc-500"
-                    : "bg-zinc-50 border-zinc-200 text-zinc-400"
-                }`}
-              >
-                <ShoppingBag className="w-5 h-5" />
-              </div>
-              <div>
-                <p
-                  className={`font-display font-bold text-sm ${
-                    isDark ? "text-zinc-200" : "text-zinc-800"
+            <div className="space-y-6 animate-in fade-in duration-200">
+              <div className="text-center py-8 space-y-4">
+                <div
+                  className={`w-12 h-12 rounded-full flex items-center justify-center mx-auto border ${
+                    isDark
+                      ? "bg-zinc-950 border-zinc-800 text-zinc-500"
+                      : "bg-zinc-50 border-zinc-200 text-zinc-400"
                   }`}
                 >
-                  Your order bag is empty
-                </p>
-                <p className="text-xs text-zinc-500 mt-1 max-w-[240px] mx-auto leading-relaxed">
-                  Add everything you want from the catalog, then click Buy Now to record your
-                  details and pay via COD, UPI, or Cards.
-                </p>
+                  <ShoppingBag className="w-5 h-5" />
+                </div>
+                <div>
+                  <p
+                    className={`font-display font-bold text-sm ${
+                      isDark ? "text-zinc-200" : "text-zinc-800"
+                    }`}
+                  >
+                    Your order bag is empty
+                  </p>
+                  <p className="text-xs text-zinc-500 mt-1 max-w-[240px] mx-auto leading-relaxed">
+                    Add everything you want from the catalog, then click Buy Now to record your
+                    details and pay via COD, UPI, or Cards.
+                  </p>
+                </div>
               </div>
+
+              {!currentUser && restoredGuestOrders.length > 0 && (
+                <div
+                  className={`p-4 rounded-2xl border space-y-3 ${
+                    isDark ? "bg-zinc-950 border-zinc-800" : "bg-zinc-50 border-zinc-200"
+                  }`}
+                  id="restored-guest-orders-panel"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <ShieldCheck className="w-4 h-4 text-emerald-500 shrink-0" />
+                      <span className="text-xs font-display font-bold uppercase tracking-wider">
+                        Recent Guest Orders
+                      </span>
+                    </div>
+                    <span className="text-[10px] font-mono text-zinc-400">
+                      Protected Cookie Session
+                    </span>
+                  </div>
+                  <div className="space-y-2">
+                    {restoredGuestOrders.map((guestOrd) => (
+                      <div
+                        key={guestOrd.id}
+                        className={`p-3 rounded-xl border flex flex-col gap-2 ${
+                          isDark
+                            ? "bg-zinc-900 border-zinc-800"
+                            : "bg-white border-zinc-200"
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <div>
+                            <p className="text-xs font-mono font-bold">#{guestOrd.id}</p>
+                            <p className="text-[11px] text-zinc-400">
+                              {guestOrd.billNumber || "Invoice"} • {currencySymbol}
+                              {guestOrd.totalAmount.toLocaleString()}
+                            </p>
+                          </div>
+                          <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-500 font-bold uppercase">
+                            {guestOrd.paymentStatus === "paid" ? "Paid" : guestOrd.status}
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const pdfArtifact = generateOrderPDF(guestOrd, {
+                                brandName,
+                                currencySymbol,
+                              });
+                              setGeneratedOrderPdf(pdfArtifact);
+                              setDispatchStatus(guestOrd.dispatchStatus || null);
+                              setCreatedOrder({
+                                ...guestOrd,
+                                pdfFilename: guestOrd.pdfFilename || pdfArtifact.filename,
+                              });
+                            }}
+                            className={`flex-1 py-2 px-3 rounded-lg text-xs font-display font-bold flex items-center justify-center gap-1.5 cursor-pointer transition-colors ${
+                              isDark
+                                ? "bg-emerald-500 text-zinc-950 hover:bg-emerald-400"
+                                : "bg-zinc-900 text-white hover:bg-zinc-800"
+                            }`}
+                          >
+                            <Receipt className="w-3.5 h-3.5" />
+                            Open Receipt &amp; PDF
+                          </button>
+                          {onRevokeGuestOrder && (
+                            <button
+                              type="button"
+                              disabled={revokingOrderId === guestOrd.id}
+                              onClick={async () => {
+                                setRevokingOrderId(guestOrd.id);
+                                try {
+                                  await onRevokeGuestOrder(guestOrd.id);
+                                } finally {
+                                  setRevokingOrderId(null);
+                                }
+                              }}
+                              className={`py-2 px-2.5 rounded-lg text-[11px] font-mono border cursor-pointer transition-colors ${
+                                isDark
+                                  ? "border-zinc-700 text-zinc-400 hover:text-red-400 hover:border-red-500/40"
+                                  : "border-zinc-200 text-zinc-600 hover:text-red-600 hover:border-red-300"
+                              }`}
+                              title="Revoke guest access on this browser"
+                            >
+                              {revokingOrderId === guestOrd.id ? "..." : "Revoke"}
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {!currentUser && (
+                <div
+                  className={`p-4 rounded-2xl border space-y-3 ${
+                    isDark ? "bg-zinc-950/70 border-zinc-800" : "bg-zinc-50 border-zinc-200"
+                  }`}
+                >
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowGuestRecoveryForm((v) => !v);
+                      setGuestRecoveryError(null);
+                    }}
+                    className="w-full flex items-center justify-between text-xs font-display font-bold cursor-pointer"
+                  >
+                    <span className="flex items-center gap-2">
+                      <Lock className="w-3.5 h-3.5 text-zinc-400" />
+                      Find a Guest Order
+                    </span>
+                    <span className="text-[11px] font-mono text-emerald-500">
+                      {showGuestRecoveryForm ? "Hide" : "Recover Access"}
+                    </span>
+                  </button>
+                  {showGuestRecoveryForm && (
+                    <form
+                      onSubmit={async (e) => {
+                        e.preventDefault();
+                        if (isRecoveringGuestOrder) return;
+                        setGuestRecoveryError(null);
+                        setIsRecoveringGuestOrder(true);
+                        try {
+                          const recovered = await recoverGuestOrder({
+                            orderId: recoveryOrderId.trim(),
+                            email: recoveryEmail.trim(),
+                            phone: recoveryPhone.trim(),
+                          });
+                          if (onGuestOrderRecovered) {
+                            onGuestOrderRecovered(recovered, false);
+                          }
+                          const pdfArtifact = generateOrderPDF(recovered, {
+                            brandName,
+                            currencySymbol,
+                          });
+                          setGeneratedOrderPdf(pdfArtifact);
+                          setDispatchStatus(recovered.dispatchStatus || null);
+                          setCreatedOrder({
+                            ...recovered,
+                            pdfFilename: recovered.pdfFilename || pdfArtifact.filename,
+                          });
+                          setShowGuestRecoveryForm(false);
+                        } catch (recErr: any) {
+                          setGuestRecoveryError(
+                            recErr?.message || "Could not verify guest order details."
+                          );
+                        } finally {
+                          setIsRecoveringGuestOrder(false);
+                        }
+                      }}
+                      className="space-y-2.5 pt-1"
+                    >
+                      <p className="text-[11px] text-zinc-400 leading-relaxed">
+                        Enter your Order ID together with the matching checkout email and phone
+                        number to restore secure invoice access.
+                      </p>
+                      <input
+                        type="text"
+                        required
+                        placeholder="Order ID (e.g. ORD-AB12CD34)"
+                        value={recoveryOrderId}
+                        onChange={(e) => setRecoveryOrderId(e.target.value)}
+                        className={`w-full px-3 py-2 rounded-xl border text-xs outline-none ${
+                          isDark
+                            ? "bg-zinc-900 border-zinc-700 text-zinc-100 placeholder-zinc-500"
+                            : "bg-white border-zinc-200 text-zinc-900"
+                        }`}
+                      />
+                      <input
+                        type="email"
+                        required
+                        placeholder="Checkout Email Address"
+                        value={recoveryEmail}
+                        onChange={(e) => setRecoveryEmail(e.target.value)}
+                        className={`w-full px-3 py-2 rounded-xl border text-xs outline-none ${
+                          isDark
+                            ? "bg-zinc-900 border-zinc-700 text-zinc-100 placeholder-zinc-500"
+                            : "bg-white border-zinc-200 text-zinc-900"
+                        }`}
+                      />
+                      <input
+                        type="tel"
+                        required
+                        placeholder="Checkout Phone Number"
+                        value={recoveryPhone}
+                        onChange={(e) => setRecoveryPhone(e.target.value)}
+                        className={`w-full px-3 py-2 rounded-xl border text-xs outline-none ${
+                          isDark
+                            ? "bg-zinc-900 border-zinc-700 text-zinc-100 placeholder-zinc-500"
+                            : "bg-white border-zinc-200 text-zinc-900"
+                        }`}
+                      />
+                      {guestRecoveryError && (
+                        <p className="text-[11px] text-red-400">{guestRecoveryError}</p>
+                      )}
+                      <button
+                        type="submit"
+                        disabled={isRecoveringGuestOrder}
+                        className={`w-full py-2.5 rounded-xl text-xs font-display font-bold flex items-center justify-center gap-2 cursor-pointer transition-colors ${
+                          isDark
+                            ? "bg-white text-zinc-950 hover:bg-zinc-200 disabled:opacity-60"
+                            : "bg-zinc-900 text-white hover:bg-zinc-800 disabled:opacity-60"
+                        }`}
+                      >
+                        {isRecoveringGuestOrder ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <RefreshCw className="w-3.5 h-3.5" />
+                        )}
+                        Verify &amp; Restore Order
+                      </button>
+                    </form>
+                  )}
+                </div>
+              )}
             </div>
           ) : (
             /* ================= STEP 1: SELECTED ITEMS & RECORD CUSTOMER DETAILS ================= */

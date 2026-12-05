@@ -6,7 +6,6 @@ import {
   CUSTOMER_COOKIE,
   DatabaseNotConfiguredError,
   ensurePgSchema,
-  extractGuestOrderToken,
   generateGuestOrderToken,
   GUEST_ORDER_TOKEN_TTL_DAYS,
   hashGuestOrderToken,
@@ -15,9 +14,13 @@ import {
   isSessionSecretConfigured,
   parseCookies,
   passesCsrfCheck,
+  readGuestAccessEntriesFromRequest,
+  removeGuestAccessCookieEntries,
   resolveAuthFromRequest,
+  resolveGuestTokenFromRequest,
   SessionSecretMissingError,
   signAuthToken,
+  upsertGuestAccessCookie,
   verifyAuthToken,
   verifyGuestOrderTokenHash,
   verifyPassword,
@@ -32,6 +35,8 @@ import {
   enqueueOutboxDispatchTx,
   deductStockForOrderItems,
   validateAndPriceOrderItemsTx,
+  verifyOrderItemsAndDeliveryMatch,
+  verifyOrderMatchesPaymentSession,
 } from "./fulfillmentOutbox";
 import {
   mapDbOrderRowToDispatchPayload,
@@ -968,6 +973,34 @@ export function registerDbRoutes(app: express.Express) {
   // --------------------------------------------------------------------------
   // 6. ORDERS (Strict Transaction + Stock Validation + Idempotent Duplicate Guard)
   // --------------------------------------------------------------------------
+  const guestRecoveryAttempts = new Map<string, { count: number; resetAt: number }>();
+
+  function checkGuestRecoveryRateLimit(ip: string, lookupKey: string): boolean {
+    const now = Date.now();
+    if (guestRecoveryAttempts.size > 2000) {
+      for (const [k, entry] of guestRecoveryAttempts.entries()) {
+        if (entry.resetAt <= now) guestRecoveryAttempts.delete(k);
+      }
+    }
+    const windowMs = 15 * 60 * 1000;
+    const keys = [
+      { key: `ip:${ip}`, limit: 20 },
+      { key: `target:${ip}:${lookupKey}`, limit: 8 },
+    ];
+    for (const item of keys) {
+      const current = guestRecoveryAttempts.get(item.key);
+      if (!current || current.resetAt <= now) {
+        guestRecoveryAttempts.set(item.key, { count: 1, resetAt: now + windowMs });
+      } else {
+        current.count += 1;
+        if (current.count > item.limit) {
+          return false;
+        }
+      }
+    }
+    return true;
+  }
+
   app.post("/api/db/guest-orders", async (req, res) => {
     if (!isPostgresConfigured()) {
       return res.status(503).json({
@@ -1026,7 +1059,6 @@ export function registerDbRoutes(app: express.Express) {
     const requestedPaymentStatus = o.paymentStatus === "paid" ? "paid" : "unpaid";
     const razorpayOrderId = o.razorpayOrderId ? String(o.razorpayOrderId).trim() : null;
     const razorpayPaymentId = o.razorpayPaymentId ? String(o.razorpayPaymentId).trim() : null;
-    const incomingGuestToken = extractGuestOrderToken(req);
     const baseUrl = getPublicBaseUrl(req);
 
     try {
@@ -1038,6 +1070,7 @@ export function registerDbRoutes(app: express.Express) {
         await client.query("BEGIN");
 
         // 1. Idempotency check across idempotency_key, razorpay_order_id, razorpay_payment_id
+        // SECURITY: Idempotency keys ONLY prevent duplicate creation — they NEVER authorize returning PII!
         const existingRes = await client.query(
           `SELECT * FROM orders
            WHERE idempotency_key = $1
@@ -1057,32 +1090,72 @@ export function registerDbRoutes(app: express.Express) {
             });
           }
 
-          let authorizedDuplicate =
-            Boolean(row.idempotency_key) && row.idempotency_key === idempotencyKey;
+          const targetLookupIds = [
+            String(row.id),
+            ...(row.razorpay_order_id ? [String(row.razorpay_order_id)] : []),
+          ];
+          const { token: incomingGuestToken, viaCookie } = resolveGuestTokenFromRequest(
+            req,
+            targetLookupIds
+          );
 
-          if (!authorizedDuplicate && incomingGuestToken) {
-            const tokRes = await client.query(
-              `SELECT token_hash, revoked_at, expires_at
-               FROM guest_order_tokens
-               WHERE order_id = $1 LIMIT 1`,
-              [row.id]
-            );
-            const tokRow = tokRes.rows[0];
-            if (
-              tokRow &&
-              !tokRow.revoked_at &&
-              new Date(tokRow.expires_at).getTime() > Date.now() &&
-              verifyGuestOrderTokenHash(incomingGuestToken, String(tokRow.token_hash))
-            ) {
-              authorizedDuplicate = true;
-            }
+          if (viaCookie && !passesCsrfCheck(req)) {
+            await client.query("ROLLBACK");
+            return res.status(403).json({ error: "Invalid request origin." });
           }
 
-          if (!authorizedDuplicate) {
+          if (!incomingGuestToken) {
+            await client.query("ROLLBACK");
+            return res.status(401).json({
+              error:
+                "Order already exists. A valid guest order token is required to access existing order details.",
+              duplicatePrevented: true,
+            });
+          }
+
+          const tokRes = await client.query(
+            `SELECT id, token_hash, revoked_at, expires_at
+             FROM guest_order_tokens
+             WHERE order_id = $1 LIMIT 1`,
+            [row.id]
+          );
+          const tokRow = tokRes.rows[0];
+          if (!tokRow || !tokRow.token_hash) {
             await client.query("ROLLBACK");
             return res.status(403).json({
-              error: "Unauthorized duplicate order reference.",
+              error: "Guest access token is not valid for this order.",
+              duplicatePrevented: true,
             });
+          }
+          if (tokRow.revoked_at) {
+            await client.query("ROLLBACK");
+            return res.status(403).json({
+              error: "Guest order access token has been revoked.",
+              duplicatePrevented: true,
+            });
+          }
+          if (!tokRow.expires_at || new Date(tokRow.expires_at).getTime() <= Date.now()) {
+            await client.query("ROLLBACK");
+            return res.status(403).json({
+              error: "Guest order access token has expired.",
+              duplicatePrevented: true,
+            });
+          }
+          if (!verifyGuestOrderTokenHash(incomingGuestToken, String(tokRow.token_hash))) {
+            await client.query("ROLLBACK");
+            return res.status(403).json({
+              error: "Invalid guest order access token.",
+              duplicatePrevented: true,
+            });
+          }
+
+          if (row.payment_status === "paid" || requestedPaymentStatus === "paid") {
+            verifyOrderItemsAndDeliveryMatch(
+              o.items,
+              deliveryMethod,
+              Array.isArray(row.items) ? row.items : [],
+              String(row.delivery_method || "delivery")
+            );
           }
 
           if (!row.idempotency_key) {
@@ -1093,15 +1166,30 @@ export function registerDbRoutes(app: express.Express) {
             row = patched.rows[0] || row;
           }
 
+          await client
+            .query("UPDATE guest_order_tokens SET last_used_at = NOW() WHERE id = $1", [
+              tokRow.id,
+            ])
+            .catch(() => {});
+
           await client.query("COMMIT");
+
+          upsertGuestAccessCookie(req, res, [
+            { id: String(row.id), token: incomingGuestToken },
+            ...(row.razorpay_order_id
+              ? [{ id: String(row.razorpay_order_id), token: incomingGuestToken }]
+              : []),
+          ]);
+
           return res.status(200).json({ order: mapOrderRow(row), duplicate: true });
         }
 
-        // 2. Lock optional payment session & enforce server-side payment rules before deducting stock
+        // 2. Lock optional payment session & enforce server-side payment rules before validating/deducting stock
         let verifiedSessionRow: any = null;
         let effectivePaymentStatus: "paid" | "unpaid" = "unpaid";
         let effectiveStatus = "pending";
         let verifiedGatewayAt: string | null = null;
+        let sessionGuestToken: string | null = null;
 
         if (paymentChannel === "cod") {
           effectivePaymentStatus = "unpaid";
@@ -1131,19 +1219,25 @@ export function registerDbRoutes(app: express.Express) {
               error: "This payment session belongs to a registered customer account.",
             });
           }
+          const { token: sessTok, viaCookie: sessViaCookie } = resolveGuestTokenFromRequest(
+            req,
+            [razorpayOrderId, String(verifiedSessionRow.local_order_id || "")].filter(Boolean)
+          );
+          if (sessViaCookie && !passesCsrfCheck(req)) {
+            await client.query("ROLLBACK");
+            return res.status(403).json({ error: "Invalid request origin." });
+          }
           if (
             verifiedSessionRow.guest_token_hash &&
-            (!incomingGuestToken ||
-              !verifyGuestOrderTokenHash(
-                incomingGuestToken,
-                String(verifiedSessionRow.guest_token_hash)
-              ))
+            (!sessTok ||
+              !verifyGuestOrderTokenHash(sessTok, String(verifiedSessionRow.guest_token_hash)))
           ) {
             await client.query("ROLLBACK");
             return res.status(403).json({
               error: "Invalid or missing guest checkout token for this payment session.",
             });
           }
+          sessionGuestToken = sessTok;
           if (
             !verifiedSessionRow.gateway_confirmed ||
             verifiedSessionRow.razorpay_payment_id !== razorpayPaymentId
@@ -1173,16 +1267,24 @@ export function registerDbRoutes(app: express.Express) {
                   error: "This payment session belongs to a registered customer account.",
                 });
               }
+              const { token: sessTok, viaCookie: sessViaCookie } = resolveGuestTokenFromRequest(
+                req,
+                [razorpayOrderId, String(s.local_order_id || "")].filter(Boolean)
+              );
+              if (sessViaCookie && !passesCsrfCheck(req)) {
+                await client.query("ROLLBACK");
+                return res.status(403).json({ error: "Invalid request origin." });
+              }
               if (
                 s.guest_token_hash &&
-                (!incomingGuestToken ||
-                  !verifyGuestOrderTokenHash(incomingGuestToken, String(s.guest_token_hash)))
+                (!sessTok || !verifyGuestOrderTokenHash(sessTok, String(s.guest_token_hash)))
               ) {
                 await client.query("ROLLBACK");
                 return res.status(403).json({
                   error: "Invalid guest checkout token for this payment session.",
                 });
               }
+              sessionGuestToken = sessTok;
               verifiedSessionRow = s;
             }
           }
@@ -1190,26 +1292,34 @@ export function registerDbRoutes(app: express.Express) {
           effectiveStatus = "pending";
         }
 
-        // 3. Validate product IDs, availability, sizes & stock, compute canonical prices from PostgreSQL & deduct stock atomically
+        // 3. Validate product IDs, availability, sizes & stock and compute canonical prices WITHOUT deducting stock yet
         const pricing = await validateAndPriceOrderItemsTx(
           client,
           o.items,
           deliveryMethod,
-          { deductStock: true }
+          { deductStock: false }
         );
 
-        if (
-          effectivePaymentStatus === "paid" &&
-          verifiedSessionRow &&
-          Number(verifiedSessionRow.amount_in_paise) !== pricing.totalAmountInPaise
-        ) {
-          await client.query("ROLLBACK");
-          return res.status(400).json({
-            error: "Order total does not match verified payment session amount.",
+        // 4. Bind order items, quantities, sizes, colors, deliveryMethod, currency, amount & customer details to payment_sessions
+        if (verifiedSessionRow) {
+          verifyOrderMatchesPaymentSession({
+            sessionRow: verifiedSessionRow,
+            pricingItems: pricing.items,
+            pricingTotalAmountInPaise: pricing.totalAmountInPaise,
+            deliveryMethod,
+            customerName,
+            customerPhone,
+            customerEmail,
+            customerAddress,
+            currency: o.currency ? String(o.currency) : "INR",
+            razorpaySignature: o.razorpaySignature ? String(o.razorpaySignature) : undefined,
           });
         }
 
-        // 4. Generate canonical server order ID and guest token hash
+        // 5. All authorization, payment, pricing, and session-binding checks passed — now deduct stock atomically
+        await deductStockForOrderItems(client, pricing.items);
+
+        // 6. Generate canonical server order ID and guest token hash
         let serverOrderId =
           verifiedSessionRow?.local_order_id &&
           typeof verifiedSessionRow.local_order_id === "string"
@@ -1355,6 +1465,14 @@ export function registerDbRoutes(app: express.Express) {
           void processOutboxJobForOrder(serverOrderId, baseUrl);
         }
 
+        const cookieToken = mintedGuestOrderToken || sessionGuestToken;
+        if (cookieToken) {
+          upsertGuestAccessCookie(req, res, [
+            { id: serverOrderId, token: cookieToken },
+            ...(razorpayOrderId ? [{ id: razorpayOrderId, token: cookieToken }] : []),
+          ]);
+        }
+
         return res.status(201).json({
           order: mapOrderRow(inserted.rows[0]),
           ...(mintedGuestOrderToken ? { guestOrderToken: mintedGuestOrderToken } : {}),
@@ -1367,6 +1485,258 @@ export function registerDbRoutes(app: express.Express) {
       }
     } catch (err) {
       return handleDbError(res, err, "Failed to save guest order.");
+    }
+  });
+
+  app.get("/api/db/guest-orders/session", async (req, res) => {
+    if (!isPostgresConfigured()) {
+      return res.json({ orders: [] });
+    }
+    const entries = readGuestAccessEntriesFromRequest(req);
+    if (entries.length === 0) {
+      return res.json({ orders: [] });
+    }
+
+    try {
+      const pool = await ensurePgSchema();
+      const seenOrderIds = new Set<string>();
+      const validOrders: any[] = [];
+      const staleEntryIds: string[] = [];
+
+      for (const entry of entries) {
+        const ordRes = await pool.query(
+          `SELECT o.*,
+                  t.id AS guest_token_id,
+                  t.token_hash AS guest_token_hash,
+                  t.expires_at AS guest_token_expires_at,
+                  t.revoked_at AS guest_token_revoked_at
+           FROM orders o
+           LEFT JOIN guest_order_tokens t ON t.order_id = o.id
+           WHERE o.id = $1 OR o.razorpay_order_id = $1
+           LIMIT 1`,
+          [entry.id]
+        );
+        if (ordRes.rows.length === 0) {
+          const sessRes = await pool.query(
+            "SELECT guest_token_hash FROM payment_sessions WHERE order_id = $1 OR local_order_id = $1 LIMIT 1",
+            [entry.id]
+          );
+          const sessRow = sessRes.rows[0];
+          if (
+            !sessRow?.guest_token_hash ||
+            !verifyGuestOrderTokenHash(entry.t, String(sessRow.guest_token_hash))
+          ) {
+            staleEntryIds.push(entry.id);
+          }
+          continue;
+        }
+
+        const row = ordRes.rows[0];
+        if (
+          row.user_id ||
+          !row.is_guest ||
+          !row.guest_token_hash ||
+          row.guest_token_revoked_at ||
+          !row.guest_token_expires_at ||
+          new Date(row.guest_token_expires_at).getTime() <= Date.now() ||
+          !verifyGuestOrderTokenHash(entry.t, String(row.guest_token_hash))
+        ) {
+          staleEntryIds.push(entry.id);
+          continue;
+        }
+
+        const orderIdStr = String(row.id);
+        if (!seenOrderIds.has(orderIdStr)) {
+          seenOrderIds.add(orderIdStr);
+          validOrders.push(mapOrderRow(row));
+        }
+      }
+
+      if (staleEntryIds.length > 0) {
+        removeGuestAccessCookieEntries(req, res, staleEntryIds);
+      }
+
+      return res.json({ orders: validOrders });
+    } catch (err) {
+      return handleDbError(res, err, "Failed to restore guest order session.");
+    }
+  });
+
+  app.post("/api/db/guest-orders/recover", async (req, res) => {
+    if (!isPostgresConfigured()) {
+      return res.status(503).json({
+        configured: false,
+        error: "PostgreSQL database is not configured yet.",
+      });
+    }
+    if (req.headers.origin && !passesCsrfCheck(req)) {
+      return res.status(403).json({ error: "Invalid request origin." });
+    }
+
+    const body = req.body || {};
+    const orderId = typeof body.orderId === "string" ? body.orderId.trim() : "";
+    const idempotencyKey =
+      typeof body.idempotencyKey === "string" ? body.idempotencyKey.trim() : "";
+    const cleanEmail = normalizeEmail(typeof body.email === "string" ? body.email : "");
+    const cleanPhoneKey = normalizePhoneKey(typeof body.phone === "string" ? body.phone : "");
+
+    if (!orderId && !idempotencyKey) {
+      return res.status(400).json({
+        error: "An Order ID or checkout reference is required to recover a guest order.",
+      });
+    }
+    if (!cleanEmail || !cleanEmail.includes("@") || cleanPhoneKey.length < 7) {
+      return res.status(400).json({
+        error:
+          "Both the matching customer email address and phone number are required to recover a guest order.",
+      });
+    }
+
+    const clientIp =
+      String(req.headers["x-forwarded-for"] || req.ip || "unknown")
+        .split(",")[0]
+        .trim() || "unknown";
+    const lookupKey = orderId || idempotencyKey;
+    if (!checkGuestRecoveryRateLimit(clientIp, lookupKey)) {
+      return res.status(429).json({
+        error: "Too many guest order recovery attempts. Please wait a few minutes and try again.",
+      });
+    }
+
+    try {
+      const pool = await ensurePgSchema();
+      const client = await pool.connect();
+      try {
+        await client.query("BEGIN");
+
+        const resOrder = orderId
+          ? await client.query(
+              `SELECT o.*,
+                      t.id AS guest_token_id,
+                      t.token_hash AS guest_token_hash,
+                      t.expires_at AS guest_token_expires_at,
+                      t.revoked_at AS guest_token_revoked_at
+               FROM orders o
+               LEFT JOIN guest_order_tokens t ON t.order_id = o.id
+               WHERE o.id = $1
+               LIMIT 1
+               FOR UPDATE OF o`,
+              [orderId]
+            )
+          : await client.query(
+              `SELECT o.*,
+                      t.id AS guest_token_id,
+                      t.token_hash AS guest_token_hash,
+                      t.expires_at AS guest_token_expires_at,
+                      t.revoked_at AS guest_token_revoked_at
+               FROM orders o
+               LEFT JOIN guest_order_tokens t ON t.order_id = o.id
+               WHERE o.idempotency_key = $1
+               LIMIT 1
+               FOR UPDATE OF o`,
+              [idempotencyKey]
+            );
+
+        if (resOrder.rows.length === 0) {
+          await client.query("ROLLBACK");
+          return res.status(404).json({ error: "No matching guest order found." });
+        }
+
+        const row = resOrder.rows[0];
+        if (row.user_id || !row.is_guest) {
+          await client.query("ROLLBACK");
+          return res.status(403).json({
+            error: "This order belongs to a registered customer account. Please sign in to view it.",
+          });
+        }
+
+        if (idempotencyKey && orderId && row.idempotency_key && row.idempotency_key !== idempotencyKey) {
+          await client.query("ROLLBACK");
+          return res.status(403).json({
+            error: "Verification details do not match this guest order.",
+          });
+        }
+
+        const storedEmail = normalizeEmail(row.customer_email || "");
+        const storedPhoneKey = normalizePhoneKey(row.customer_phone || "");
+        if (!storedEmail || storedEmail !== cleanEmail || !storedPhoneKey || storedPhoneKey !== cleanPhoneKey) {
+          await client.query("ROLLBACK");
+          return res.status(403).json({
+            error: "Verification details do not match this guest order.",
+          });
+        }
+
+        if (!row.guest_token_id) {
+          await client.query("ROLLBACK");
+          return res.status(403).json({
+            error: "Guest order access token is not active for this order.",
+          });
+        }
+        if (row.guest_token_revoked_at) {
+          await client.query("ROLLBACK");
+          return res.status(403).json({
+            error: "Guest order access token has been revoked.",
+          });
+        }
+        if (!row.guest_token_expires_at || new Date(row.guest_token_expires_at).getTime() <= Date.now()) {
+          await client.query("ROLLBACK");
+          return res.status(403).json({
+            error: "Guest order access token has expired.",
+          });
+        }
+
+        // Rotate the single per-order token hash atomically (preserving order_id UNIQUE and original expires_at)
+        const rotatedToken = generateGuestOrderToken();
+        const rotatedHash = hashGuestOrderToken(rotatedToken);
+        const rotRes = await client.query(
+          `UPDATE guest_order_tokens
+           SET token_hash = $1,
+               last_used_at = NOW()
+           WHERE id = $2
+             AND order_id = $3
+             AND revoked_at IS NULL
+             AND expires_at > NOW()
+           RETURNING id, expires_at`,
+          [rotatedHash, row.guest_token_id, row.id]
+        );
+        if (rotRes.rows.length === 0) {
+          await client.query("ROLLBACK");
+          return res.status(403).json({
+            error: "Guest order access token is revoked or expired.",
+          });
+        }
+
+        if (row.razorpay_order_id) {
+          await client.query(
+            `UPDATE payment_sessions
+             SET guest_token_hash = $1, updated_at = NOW()
+             WHERE order_id = $2 AND user_id IS NULL`,
+            [rotatedHash, row.razorpay_order_id]
+          );
+        }
+
+        await client.query("COMMIT");
+
+        const expMs = new Date(rotRes.rows[0].expires_at).getTime();
+        upsertGuestAccessCookie(req, res, [
+          { id: String(row.id), token: rotatedToken, expMs },
+          ...(row.razorpay_order_id
+            ? [{ id: String(row.razorpay_order_id), token: rotatedToken, expMs }]
+            : []),
+        ]);
+
+        return res.json({
+          order: mapOrderRow(row),
+          recovered: true,
+        });
+      } catch (txErr) {
+        await client.query("ROLLBACK").catch(() => {});
+        throw txErr;
+      } finally {
+        client.release();
+      }
+    } catch (err) {
+      return handleDbError(res, err, "Failed to recover guest order.");
     }
   });
 
@@ -1384,7 +1754,7 @@ export function registerDbRoutes(app: express.Express) {
 
     try {
       const pool = await ensurePgSchema();
-      const rawToken = extractGuestOrderToken(req);
+      const { token: rawToken } = resolveGuestTokenFromRequest(req, orderId);
       const authz = await authorizeGuestOrderAccess(pool, orderId, rawToken);
       if (!authz.ok) {
         const denied = authz as { ok: false; status: number; error: string };
@@ -1410,7 +1780,7 @@ export function registerDbRoutes(app: express.Express) {
 
     try {
       const pool = await ensurePgSchema();
-      const rawToken = extractGuestOrderToken(req);
+      const { token: rawToken } = resolveGuestTokenFromRequest(req, orderId);
       const authz = await authorizeGuestOrderAccess(pool, orderId, rawToken);
       if (!authz.ok) {
         const denied = authz as { ok: false; status: number; error: string };
@@ -1454,23 +1824,37 @@ export function registerDbRoutes(app: express.Express) {
         return res.status(403).json({ error: "Invalid request origin." });
       }
       if (auth?.role !== "admin") {
-        if (req.headers.origin && !passesCsrfCheck(req)) {
+        const { token: rawToken, viaCookie: guestViaCookie } = resolveGuestTokenFromRequest(
+          req,
+          orderId
+        );
+        if ((guestViaCookie || req.headers.origin) && !passesCsrfCheck(req)) {
           return res.status(403).json({ error: "Invalid request origin." });
         }
-        const rawToken = extractGuestOrderToken(req);
         const authz = await authorizeGuestOrderAccess(pool, orderId, rawToken);
         if (!authz.ok) {
           const denied = authz as { ok: false; status: number; error: string };
           return res.status(denied.status).json({ error: denied.error });
         }
       }
-      await pool.query(
+      const revRes = await pool.query(
         `UPDATE guest_order_tokens
          SET revoked_at = NOW()
          WHERE order_id = $1 AND revoked_at IS NULL`,
         [orderId]
       );
-      return res.json({ revoked: true, orderId });
+      const ordMeta = await pool.query(
+        "SELECT razorpay_order_id FROM orders WHERE id = $1 LIMIT 1",
+        [orderId]
+      );
+      const idsToPrune = [
+        orderId,
+        ...(ordMeta.rows[0]?.razorpay_order_id
+          ? [String(ordMeta.rows[0].razorpay_order_id)]
+          : []),
+      ];
+      removeGuestAccessCookieEntries(req, res, idsToPrune);
+      return res.json({ revoked: (revRes.rowCount ?? 0) >= 0, orderId });
     } catch (err) {
       return handleDbError(res, err, "Failed to revoke guest order access token.");
     }
@@ -1547,6 +1931,14 @@ export function registerDbRoutes(app: express.Express) {
               error: "This order belongs to another customer account.",
             });
           }
+          if (row.payment_status === "paid" || requestedPaymentStatus === "paid") {
+            verifyOrderItemsAndDeliveryMatch(
+              o.items,
+              deliveryMethod,
+              Array.isArray(row.items) ? row.items : [],
+              String(row.delivery_method || "delivery")
+            );
+          }
           if (!row.user_id && ownerUserId && !row.is_guest) {
             const patched = await client.query(
               "UPDATE orders SET user_id = $1, updated_at = NOW() WHERE id = $2 RETURNING *",
@@ -1576,8 +1968,7 @@ export function registerDbRoutes(app: express.Express) {
             });
           }
           const sessRes = await client.query(
-            `SELECT user_id, gateway_confirmed, razorpay_payment_id, amount_in_paise, confirmed_at
-             FROM payment_sessions WHERE order_id = $1 LIMIT 1 FOR UPDATE`,
+            `SELECT * FROM payment_sessions WHERE order_id = $1 LIMIT 1 FOR UPDATE`,
             [razorpayOrderId]
           );
           if (
@@ -1607,29 +1998,61 @@ export function registerDbRoutes(app: express.Express) {
             verifiedSessionRow.confirmed_at || o.gatewayConfirmedAt || new Date().toISOString();
         } else {
           // Pending UPI / manual verification order — must remain unpaid + pending until merchant verifies
+          if (razorpayOrderId) {
+            const sessRes = await client.query(
+              `SELECT * FROM payment_sessions WHERE order_id = $1 LIMIT 1 FOR UPDATE`,
+              [razorpayOrderId]
+            );
+            if (sessRes.rows.length > 0) {
+              const s = sessRes.rows[0];
+              if (
+                req.auth?.role !== "admin" &&
+                s.user_id &&
+                String(s.user_id) !== req.auth?.sub
+              ) {
+                await client.query("ROLLBACK");
+                return res.status(403).json({
+                  error: "This payment session belongs to another customer.",
+                });
+              }
+              verifiedSessionRow = s;
+            }
+          }
           effectivePaymentStatus = "unpaid";
           effectiveStatus = "pending";
         }
 
-        // 3. Validate catalog pricing, availability, sizes & deduct stock atomically from PostgreSQL
+        // 3. Validate catalog pricing, availability, sizes & stock WITHOUT deducting stock yet
         const pricing = await validateAndPriceOrderItemsTx(
           client,
           o.items,
           deliveryMethod,
-          { deductStock: true }
+          { deductStock: false }
         );
 
-        if (
-          verifiedSessionRow &&
-          Number(verifiedSessionRow.amount_in_paise) !== pricing.totalAmountInPaise
-        ) {
-          await client.query("ROLLBACK");
-          return res.status(400).json({
-            error: "Order total does not match verified payment session amount.",
+        // 4. Bind order items, quantities, sizes, colors, deliveryMethod, currency, amount & customer details to payment_sessions
+        if (verifiedSessionRow) {
+          verifyOrderMatchesPaymentSession({
+            sessionRow: verifiedSessionRow,
+            pricingItems: pricing.items,
+            pricingTotalAmountInPaise: pricing.totalAmountInPaise,
+            deliveryMethod,
+            customerName: String(o.customerName),
+            customerPhone: String(o.customerPhone || ""),
+            customerEmail: o.customerEmail ? String(o.customerEmail) : undefined,
+            customerAddress:
+              deliveryMethod === "delivery" && o.customerAddress
+                ? String(o.customerAddress)
+                : undefined,
+            currency: o.currency ? String(o.currency) : "INR",
+            razorpaySignature: o.razorpaySignature ? String(o.razorpaySignature) : undefined,
           });
         }
 
-        // 4. Insert order record with canonical items/totalAmount and stock_deducted = TRUE
+        // 5. All checks passed — deduct inventory atomically
+        await deductStockForOrderItems(client, pricing.items);
+
+        // 6. Insert order record with canonical items/totalAmount and stock_deducted = TRUE
         const createdAt = String(o.createdAt || new Date().toISOString());
         const inserted = await client.query(
           `INSERT INTO orders (
@@ -1680,7 +2103,7 @@ export function registerDbRoutes(app: express.Express) {
           ]
         );
 
-        // 5. Enqueue reliable outbox dispatch for confirmed COD orders
+        // 7. Enqueue reliable outbox dispatch for confirmed COD orders
         if (paymentChannel === "cod") {
           await enqueueOutboxDispatchTx(client, {
             order: {

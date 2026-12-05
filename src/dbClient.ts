@@ -9,28 +9,6 @@ let adminAuthToken: string | null = null;
 let hasRestoredCustomerSession = false;
 let hasRestoredAdminSession = false;
 let pgConfiguredStatus: boolean | null = null;
-const guestOrderTokens = new Map<string, string>();
-
-export function setGuestOrderToken(orderOrSessionId: string, token: string): void {
-  const cleanId = String(orderOrSessionId || "").trim();
-  const cleanTok = String(token || "").trim();
-  if (cleanId && cleanTok) {
-    guestOrderTokens.set(cleanId, cleanTok);
-  }
-}
-
-export function getGuestOrderToken(orderOrSessionId?: string | null): string | undefined {
-  if (!orderOrSessionId) return undefined;
-  return guestOrderTokens.get(String(orderOrSessionId).trim());
-}
-
-export function getGuestOrderHeaders(
-  orderOrSessionId?: string | null,
-  explicitToken?: string | null
-): Record<string, string> {
-  const token = explicitToken?.trim() || getGuestOrderToken(orderOrSessionId);
-  return token ? { "X-Guest-Order-Token": token } : {};
-}
 
 export function createCheckoutIdempotencyKey(): string {
   if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
@@ -85,12 +63,19 @@ export class DbUnconfiguredError extends Error {
 export class ApiRequestError extends Error {
   status: number;
   needsSetup?: boolean;
+  duplicatePrevented?: boolean;
 
-  constructor(message: string, status: number, needsSetup?: boolean) {
+  constructor(
+    message: string,
+    status: number,
+    needsSetup?: boolean,
+    duplicatePrevented?: boolean
+  ) {
     super(message);
     this.name = "ApiRequestError";
     this.status = status;
     this.needsSetup = needsSetup;
+    this.duplicatePrevented = duplicatePrevented;
   }
 }
 
@@ -164,7 +149,8 @@ async function apiFetch<T>(
     throw new ApiRequestError(
       data?.error || `Request failed (${res.status}).`,
       res.status,
-      Boolean(data?.needsSetup)
+      Boolean(data?.needsSetup),
+      Boolean(data?.duplicatePrevented)
     );
   }
 
@@ -549,52 +535,74 @@ export async function saveOrderDoc(
 
 export async function saveGuestOrderDoc(
   order: Order,
-  options: { idempotencyKey: string; guestToken?: string }
-): Promise<{ order: Order; guestOrderToken?: string }> {
-  const tokenToSend =
-    options.guestToken?.trim() ||
-    getGuestOrderToken(order.razorpayOrderId) ||
-    getGuestOrderToken(order.id);
+  options: { idempotencyKey: string }
+): Promise<Order> {
   const data = await apiFetch<{
     order: Order;
-    guestOrderToken?: string;
     duplicate?: boolean;
   }>("/api/db/guest-orders", {
     method: "POST",
     tokenMode: "none",
-    headers: tokenToSend ? { "X-Guest-Order-Token": tokenToSend } : undefined,
     body: JSON.stringify({
       ...order,
       idempotencyKey: options.idempotencyKey,
     }),
   });
-  const effectiveToken = data.guestOrderToken || tokenToSend;
-  if (effectiveToken && data.order?.id) {
-    setGuestOrderToken(data.order.id, effectiveToken);
-  }
   void notifyProductListeners();
   if (hasAdminToken()) {
     void notifyOrderListeners();
   }
-  return {
-    order: data.order,
-    guestOrderToken: effectiveToken,
-  };
+  return data.order;
 }
 
-export async function fetchGuestOrder(
-  orderId: string,
-  explicitToken?: string
-): Promise<Order> {
+export async function fetchGuestOrder(orderId: string): Promise<Order> {
   const data = await apiFetch<{ order: Order }>(
     `/api/db/guest-orders/${encodeURIComponent(orderId)}`,
     {
       method: "GET",
       tokenMode: "none",
-      headers: getGuestOrderHeaders(orderId, explicitToken),
     }
   );
   return data.order;
+}
+
+export async function restoreGuestOrderSession(): Promise<Order[]> {
+  try {
+    const data = await apiFetch<{ orders?: Order[] }>("/api/db/guest-orders/session", {
+      method: "GET",
+      tokenMode: "none",
+    });
+    return Array.isArray(data.orders) ? data.orders : [];
+  } catch {
+    return [];
+  }
+}
+
+export async function recoverGuestOrder(payload: {
+  orderId?: string;
+  idempotencyKey?: string;
+  email: string;
+  phone: string;
+}): Promise<Order> {
+  const data = await apiFetch<{ order: Order; recovered?: boolean }>(
+    "/api/db/guest-orders/recover",
+    {
+      method: "POST",
+      tokenMode: "none",
+      body: JSON.stringify(payload),
+    }
+  );
+  return data.order;
+}
+
+export async function revokeGuestOrderAccess(orderId: string): Promise<void> {
+  await apiFetch<{ revoked: boolean }>(
+    `/api/db/guest-orders/${encodeURIComponent(orderId)}/revoke`,
+    {
+      method: "POST",
+      tokenMode: "none",
+    }
+  );
 }
 
 export async function updateOrderDoc(
