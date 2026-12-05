@@ -9,6 +9,7 @@ import {
   ensurePgSchema,
   generateGuestOrderToken,
   generateGuestRecoveryOtp,
+  getGuestOtpVerifyOrderLimitConfig,
   getTrustedClientIp,
   GUEST_ORDER_TOKEN_TTL_DAYS,
   GUEST_RECOVERY_OTP_COOLDOWN_SECONDS,
@@ -994,10 +995,13 @@ export function registerDbRoutes(app: express.Express) {
   async function enforceGuestOtpRequestLimits(
     pool: Awaited<ReturnType<typeof ensurePgSchema>>,
     clientIp: string,
-    lookupKey: string,
-    cleanEmail: string
+    lookupKey: string
   ): Promise<{ allowed: boolean; retryAfterSeconds: number; message: string }> {
     const windowSeconds = 15 * 60;
+    const normalizedLookup = lookupKey.trim().toLowerCase();
+
+    // General IP-based abuse protection only — order-specific cooldown is NEVER consumed
+    // until order ownership and matching email + phone have been verified in PostgreSQL.
     const ipLimit = await consumeDistributedRateLimit(pool, {
       key: `otp_req_ip:${digestRateLimitPart(clientIp)}`,
       maxAttempts: 10,
@@ -1011,33 +1015,37 @@ export function registerDbRoutes(app: express.Express) {
       };
     }
 
-    const targetLimit = await consumeDistributedRateLimit(pool, {
-      key: `otp_req_target:${digestRateLimitPart(`${clientIp}|${lookupKey}`)}`,
+    const targetIpLimit = await consumeDistributedRateLimit(pool, {
+      key: `otp_req_target:${digestRateLimitPart(`${clientIp}|${normalizedLookup}`)}`,
       maxAttempts: 5,
       windowSeconds,
     });
-    if (!targetLimit.allowed) {
+    if (!targetIpLimit.allowed) {
       return {
         allowed: false,
-        retryAfterSeconds: targetLimit.retryAfterSeconds,
+        retryAfterSeconds: targetIpLimit.retryAfterSeconds,
         message: "Too many verification code requests for this order. Please wait and try again.",
       };
     }
 
-    const cooldown = await consumeDistributedRateLimit(pool, {
-      key: `otp_req_cooldown:${digestRateLimitPart(`${lookupKey}|${cleanEmail}`)}`,
-      maxAttempts: 1,
-      windowSeconds: GUEST_RECOVERY_OTP_COOLDOWN_SECONDS,
-    });
-    if (!cooldown.allowed) {
-      return {
-        allowed: false,
-        retryAfterSeconds: cooldown.retryAfterSeconds,
-        message: `Please wait ${cooldown.retryAfterSeconds}s before requesting another verification code.`,
-      };
-    }
-
     return { allowed: true, retryAfterSeconds: 0, message: "" };
+  }
+
+  async function enforceGuestOtpVerifyOrderLimit(
+    pool: Awaited<ReturnType<typeof ensurePgSchema>>,
+    orderOrReferenceKey: string
+  ): Promise<{ allowed: boolean; retryAfterSeconds: number }> {
+    const normalizedKey = orderOrReferenceKey.trim().toLowerCase();
+    const { maxAttempts, windowSeconds } = getGuestOtpVerifyOrderLimitConfig();
+    const orderLimit = await consumeDistributedRateLimit(pool, {
+      key: `otp_verify_order:${digestRateLimitPart(normalizedKey)}`,
+      maxAttempts,
+      windowSeconds,
+    });
+    return {
+      allowed: orderLimit.allowed,
+      retryAfterSeconds: orderLimit.retryAfterSeconds,
+    };
   }
 
   async function enforceGuestOtpVerifyLimits(
@@ -1046,6 +1054,8 @@ export function registerDbRoutes(app: express.Express) {
     lookupKey: string
   ): Promise<{ allowed: boolean; retryAfterSeconds: number }> {
     const windowSeconds = 15 * 60;
+    const normalizedLookup = lookupKey.trim().toLowerCase();
+
     const ipLimit = await consumeDistributedRateLimit(pool, {
       key: `otp_verify_ip:${digestRateLimitPart(clientIp)}`,
       maxAttempts: 20,
@@ -1056,12 +1066,18 @@ export function registerDbRoutes(app: express.Express) {
     }
 
     const targetLimit = await consumeDistributedRateLimit(pool, {
-      key: `otp_verify_target:${digestRateLimitPart(`${clientIp}|${lookupKey}`)}`,
+      key: `otp_verify_target:${digestRateLimitPart(`${clientIp}|${normalizedLookup}`)}`,
       maxAttempts: 8,
       windowSeconds,
     });
     if (!targetLimit.allowed) {
       return { allowed: false, retryAfterSeconds: targetLimit.retryAfterSeconds };
+    }
+
+    // IP-independent per-order / checkout-reference verification rate limit
+    const orderLimit = await enforceGuestOtpVerifyOrderLimit(pool, normalizedLookup);
+    if (!orderLimit.allowed) {
+      return { allowed: false, retryAfterSeconds: orderLimit.retryAfterSeconds };
     }
 
     return { allowed: true, retryAfterSeconds: 0 };
@@ -1670,8 +1686,7 @@ export function registerDbRoutes(app: express.Express) {
       const limitCheck = await enforceGuestOtpRequestLimits(
         pool,
         clientIp,
-        lookupKey,
-        cleanEmail
+        lookupKey
       );
       if (!limitCheck.allowed) {
         res.setHeader("Retry-After", String(limitCheck.retryAfterSeconds));
@@ -1682,9 +1697,7 @@ export function registerDbRoutes(app: express.Express) {
       }
 
       const client = await pool.connect();
-      let emailToDeliver: string | null = null;
-      let resolvedOrderId = "";
-      let generatedOtp = "";
+      let emailSentOrSkipped = true;
 
       try {
         await client.query("BEGIN");
@@ -1733,6 +1746,7 @@ export function registerDbRoutes(app: express.Express) {
             Boolean(row.guest_token_expires_at) &&
             new Date(row.guest_token_expires_at).getTime() > Date.now();
 
+          // Order-specific cooldown is ONLY checked & updated after order and email+phone match
           if (isGuestOrder && idempotencyMatches && contactMatches && tokenActive) {
             const existingOtpRes = await client.query(
               `SELECT id, used_at, expires_at, last_sent_at
@@ -1751,7 +1765,7 @@ export function registerDbRoutes(app: express.Express) {
               new Date(existingOtp.last_sent_at).getTime() > cooldownCutoff;
 
             if (!withinOrderCooldown) {
-              generatedOtp = generateGuestRecoveryOtp();
+              const generatedOtp = generateGuestRecoveryOtp();
               const otpHash = hashGuestRecoveryOtp(String(row.id), generatedOtp);
               const otpChallengeId = `OTP-${crypto.randomBytes(8).toString("hex").toUpperCase()}`;
 
@@ -1781,33 +1795,45 @@ export function registerDbRoutes(app: express.Express) {
                   GUEST_RECOVERY_OTP_MAX_ATTEMPTS,
                 ]
               );
-              emailToDeliver = String(row.customer_email || cleanEmail);
-              resolvedOrderId = String(row.id);
+
+              // Deliver email BEFORE committing OTP hash & cooldown so provider failures
+              // roll back cleanly, leave any prior valid OTP usable, and allow immediate retry.
+              let mailDelivered = false;
+              let mailProvider = "Email Provider";
+              try {
+                const mailOutcome = await sendGuestRecoveryOtpEmail({
+                  toEmail: String(row.customer_email || cleanEmail),
+                  orderId: String(row.id),
+                  otp: generatedOtp,
+                  expiresInMinutes: GUEST_RECOVERY_OTP_TTL_MINUTES,
+                  brandName: "THREAD DEN",
+                });
+                mailDelivered = Boolean(mailOutcome.delivered);
+                mailProvider = mailOutcome.provider || mailProvider;
+              } catch {
+                mailDelivered = false;
+              }
+
+              if (!mailDelivered) {
+                emailSentOrSkipped = false;
+                console.warn(
+                  `Guest recovery OTP email delivery failed via ${mailProvider}; rolled back pending OTP update.`
+                );
+              }
             }
           }
         }
 
-        await client.query("COMMIT");
+        if (emailSentOrSkipped) {
+          await client.query("COMMIT");
+        } else {
+          await client.query("ROLLBACK");
+        }
       } catch (txErr) {
         await client.query("ROLLBACK").catch(() => {});
         throw txErr;
       } finally {
         client.release();
-      }
-
-      if (emailToDeliver && generatedOtp && resolvedOrderId) {
-        const mailOutcome = await sendGuestRecoveryOtpEmail({
-          toEmail: emailToDeliver,
-          orderId: resolvedOrderId,
-          otp: generatedOtp,
-          expiresInMinutes: GUEST_RECOVERY_OTP_TTL_MINUTES,
-          brandName: "THREAD DEN",
-        });
-        if (!mailOutcome.delivered) {
-          console.warn(
-            `Guest recovery OTP email dispatch skipped/failed (${mailOutcome.provider}): ${mailOutcome.reason || "unavailable"}`
-          );
-        }
       }
 
       return res.json(uniformSuccessPayload);
@@ -1903,6 +1929,19 @@ export function registerDbRoutes(app: express.Express) {
         }
 
         const row = resOrder.rows[0];
+        const canonicalOrderKey = String(row.id || "").trim().toLowerCase();
+        if (canonicalOrderKey && canonicalOrderKey !== lookupKey.trim().toLowerCase()) {
+          const canonicalLimit = await enforceGuestOtpVerifyOrderLimit(pool, canonicalOrderKey);
+          if (!canonicalLimit.allowed) {
+            await client.query("ROLLBACK");
+            res.setHeader("Retry-After", String(canonicalLimit.retryAfterSeconds));
+            return res.status(429).json({
+              error: "Too many guest order verification attempts. Please wait a few minutes and try again.",
+              retryAfterSeconds: canonicalLimit.retryAfterSeconds,
+            });
+          }
+        }
+
         const isGuestOrder = !row.user_id && Boolean(row.is_guest);
         const idempotencyMatches =
           !idempotencyKey || !orderId || !row.idempotency_key || row.idempotency_key === idempotencyKey;

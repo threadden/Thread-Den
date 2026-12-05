@@ -1106,7 +1106,7 @@ export async function sendGuestRecoveryOtpEmail(params: {
   const safeBrand = escapeHtml(brandName);
   const safeOtp = escapeHtml(params.otp);
 
-  const subject = `${brandName} Guest Order Verification Code (${params.otp})`;
+  const subject = `${brandName} Guest Order Verification Code`;
   const text = [
     `Hello,`,
     ``,

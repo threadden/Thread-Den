@@ -8,6 +8,7 @@ import { registerNotificationRoutes } from "./notificationRoutes";
 import { registerRazorpayRoutes } from "./razorpayRoutes";
 import { registerBillPdfRoutes } from "./pdfInvoice";
 import { registerDbRoutes } from "./dbRoutes";
+import { resolveTrustProxyHops } from "./pgDb";
 
 dotenv.config({ path: [".env.local", ".env"] });
 
@@ -16,11 +17,7 @@ const moduleDirname = path.dirname(moduleFilename);
 
 const app = express();
 
-const trustProxyHops = Number(process.env.TRUST_PROXY_HOPS || "1");
-app.set(
-  "trust proxy",
-  Number.isFinite(trustProxyHops) && trustProxyHops >= 0 ? trustProxyHops : 1
-);
+app.set("trust proxy", resolveTrustProxyHops(process.env.TRUST_PROXY_HOPS));
 app.disable("x-powered-by");
 
 // Security headers (CSP, X-Content-Type-Options, X-Frame-Options, Referrer-Policy, Permissions-Policy)

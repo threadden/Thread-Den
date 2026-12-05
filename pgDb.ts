@@ -1002,6 +1002,81 @@ export function verifyGuestRecoveryOtpHash(
 // Trusted Client IP Extraction & Distributed PostgreSQL Rate Limiter
 // ============================================================================
 
+/**
+ * Parses TRUST_PROXY_HOPS strictly (integer 0..5, defaulting to 1 for single-hop
+ * Netlify/Cloud Run/reverse-proxy deployments). Throws on invalid configuration so
+ * misconfigurations (such as boolean `true` or excessive hop counts) cannot
+ * silently trust client-spoofable X-Forwarded-For headers.
+ */
+export function resolveTrustProxyHops(rawEnv?: string): number {
+  if (rawEnv === undefined || rawEnv === null) {
+    return 1;
+  }
+  const trimmed = String(rawEnv).trim();
+  if (!trimmed) {
+    return 1;
+  }
+  if (!/^\d+$/.test(trimmed)) {
+    throw new Error(
+      `Invalid TRUST_PROXY_HOPS="${trimmed}". Must be an integer between 0 and 5 (default: 1).`
+    );
+  }
+  const hops = Number(trimmed);
+  if (!Number.isSafeInteger(hops) || hops < 0 || hops > 5) {
+    throw new Error(
+      `Invalid TRUST_PROXY_HOPS=${hops}. Allowed range is 0 to 5 proxy hops.`
+    );
+  }
+  return hops;
+}
+
+/**
+ * Per-order OTP verification rate-limit configuration (independent of IP).
+ * Defaults to 10 attempts per 900 seconds (15 minutes) across all IPs.
+ */
+export function getGuestOtpVerifyOrderLimitConfig(): {
+  maxAttempts: number;
+  windowSeconds: number;
+} {
+  const rawMax = process.env.GUEST_OTP_VERIFY_ORDER_MAX_ATTEMPTS;
+  let maxAttempts = 10;
+  if (rawMax !== undefined && rawMax.trim() !== "") {
+    const trimmed = rawMax.trim();
+    if (!/^\d+$/.test(trimmed)) {
+      throw new Error(
+        `Invalid GUEST_OTP_VERIFY_ORDER_MAX_ATTEMPTS="${trimmed}". Must be a positive integer.`
+      );
+    }
+    const parsed = Number(trimmed);
+    if (parsed < 1 || parsed > 100) {
+      throw new Error(
+        `Invalid GUEST_OTP_VERIFY_ORDER_MAX_ATTEMPTS=${parsed}. Must be between 1 and 100.`
+      );
+    }
+    maxAttempts = parsed;
+  }
+
+  const rawWin = process.env.GUEST_OTP_VERIFY_ORDER_WINDOW_SECONDS;
+  let windowSeconds = 900;
+  if (rawWin !== undefined && rawWin.trim() !== "") {
+    const trimmed = rawWin.trim();
+    if (!/^\d+$/.test(trimmed)) {
+      throw new Error(
+        `Invalid GUEST_OTP_VERIFY_ORDER_WINDOW_SECONDS="${trimmed}". Must be a positive integer in seconds.`
+      );
+    }
+    const parsed = Number(trimmed);
+    if (parsed < 60 || parsed > 86400) {
+      throw new Error(
+        `Invalid GUEST_OTP_VERIFY_ORDER_WINDOW_SECONDS=${parsed}. Must be between 60 and 86400 seconds.`
+      );
+    }
+    windowSeconds = parsed;
+  }
+
+  return { maxAttempts, windowSeconds };
+}
+
 function normalizeIpCandidate(raw?: string | null): string {
   if (!raw || typeof raw !== "string") return "";
   let cleaned = raw.trim();
@@ -1048,6 +1123,9 @@ export async function consumeDistributedRateLimit(
   }
 ): Promise<DistributedRateLimitResult> {
   const rateKey = String(params.key || "").trim();
+  if (!rateKey) {
+    throw new Error("Rate limit key must not be empty.");
+  }
   const maxAttempts = Math.max(1, Math.floor(params.maxAttempts));
   const windowSeconds = Math.max(1, Math.floor(params.windowSeconds));
 
@@ -1080,8 +1158,11 @@ export async function consumeDistributedRateLimit(
     [rateKey, windowSeconds]
   );
 
-  const row = res.rows[0] || {};
-  const attempts = Number(row.attempts || 1);
+  const row = res?.rows?.[0];
+  const attempts = Number(row?.attempts);
+  if (!row || !Number.isFinite(attempts) || attempts < 1) {
+    throw new Error("Rate limit storage returned an invalid counter state.");
+  }
   const retryAfterSeconds = Math.max(1, Number(row.retry_after_seconds || windowSeconds));
   return {
     allowed: attempts <= maxAttempts,
@@ -1090,5 +1171,6 @@ export async function consumeDistributedRateLimit(
     retryAfterSeconds,
   };
 }
+
 
 
