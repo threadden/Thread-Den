@@ -240,13 +240,17 @@ export default function PriceHistoryChart({
       .attr("stroke", isLower ? "#10b981" : "#f59e0b")
       .attr("stroke-width", 2)
       .style("cursor", "pointer")
-      .on("mouseenter", (event, d) => {
+      .on("mouseenter", (event: MouseEvent, d) => {
         setHoveredPoint(d);
-        d3.select(event.currentTarget).attr("r", 6);
+        if (event.currentTarget instanceof SVGCircleElement) {
+          d3.select(event.currentTarget).attr("r", 6);
+        }
       })
-      .on("mouseleave", (event, d) => {
+      .on("mouseleave", (event: MouseEvent, d) => {
         setHoveredPoint(null);
-        d3.select(event.currentTarget).attr("r", (data.indexOf(d) === data.length - 1 ? 5 : 3.5));
+        if (event.currentTarget instanceof SVGCircleElement) {
+          d3.select(event.currentTarget).attr("r", (data.indexOf(d) === data.length - 1 ? 5 : 3.5));
+        }
       });
   }, [productId, currentPrice, currencySymbol, isDark, data, isLower]);
 
