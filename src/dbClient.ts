@@ -162,7 +162,7 @@ async function notifyProductListeners(): Promise<void> {
   if (productListeners.size === 0) return;
   try {
     const data = await apiFetch<{ products: Product[] }>("/api/db/products");
-    if (Array.isArray(data.products) && data.products.length > 0) {
+    if (Array.isArray(data.products)) {
       productListeners.forEach((cb) => cb(data.products));
     }
   } catch (err) {
@@ -469,13 +469,21 @@ export async function seedProductsIfEmpty(defaultProducts: Product[]): Promise<v
   }
 }
 
-export async function saveProductDoc(product: Product): Promise<void> {
-  await apiFetch(`/api/db/products/${encodeURIComponent(product.id)}`, {
-    method: "PUT",
-    tokenMode: "admin",
-    body: JSON.stringify(product),
-  });
+export async function saveProductDoc(
+  product: Product,
+  options?: { syncStock?: boolean }
+): Promise<Product> {
+  const payload = options?.syncStock ? { ...product, syncStock: true } : product;
+  const data = await apiFetch<{ product: Product }>(
+    `/api/db/products/${encodeURIComponent(product.id)}`,
+    {
+      method: "PUT",
+      tokenMode: "admin",
+      body: JSON.stringify(payload),
+    }
+  );
   void notifyProductListeners();
+  return data.product;
 }
 
 export async function deleteProductDoc(productId: string): Promise<void> {
@@ -486,13 +494,23 @@ export async function deleteProductDoc(productId: string): Promise<void> {
   void notifyProductListeners();
 }
 
-export async function updateProductStockDoc(productId: string, stockCount: number): Promise<void> {
-  await apiFetch(`/api/db/products/${encodeURIComponent(productId)}/stock`, {
-    method: "PATCH",
-    tokenMode: "admin",
-    body: JSON.stringify({ stockCount }),
-  });
+export async function updateProductStockDoc(
+  productId: string,
+  stockCount: number
+): Promise<Product> {
+  if (!Number.isFinite(stockCount) || !Number.isInteger(stockCount) || stockCount < 0) {
+    throw new Error("Stock quantity cannot be negative and must be a whole number.");
+  }
+  const data = await apiFetch<{ product: Product }>(
+    `/api/db/products/${encodeURIComponent(productId)}/stock`,
+    {
+      method: "PATCH",
+      tokenMode: "admin",
+      body: JSON.stringify({ stockCount }),
+    }
+  );
   void notifyProductListeners();
+  return data.product;
 }
 
 export function subscribeProducts(onUpdate: (products: Product[]) => void): () => void {

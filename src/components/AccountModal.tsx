@@ -1619,7 +1619,7 @@ Thank you for shopping with Thread Den Streetwear!
                                   <span className={`text-[9px] font-mono uppercase font-bold ${
                                     isOutOfStock ? "text-red-400" : "text-emerald-400"
                                   }`}>
-                                    {isOutOfStock ? "Sold Out" : `In Stock (${prod.stockCount})`}
+                                    {isOutOfStock ? "Out of Stock" : `In Stock (${prod.stockCount})`}
                                   </span>
 
                                   <button

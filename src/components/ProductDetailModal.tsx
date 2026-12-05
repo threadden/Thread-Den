@@ -109,10 +109,22 @@ export default function ProductDetailModal({
     }
   }, [product]);
 
+  // Keep quantity clamped if live stock changes while modal stays open
+  useEffect(() => {
+    if (!product) return;
+    if (product.stockCount <= 0 || !product.isAvailable) {
+      setQuantity(1);
+    } else if (quantity > product.stockCount) {
+      setQuantity(product.stockCount);
+    }
+  }, [product?.id, product?.stockCount, product?.isAvailable]);
+
   if (!product) return null;
   const collectionGroup = inferProductCollection(product);
+  const isOutOfStock = product.stockCount <= 0 || !product.isAvailable;
 
   const handleQuantityChange = (val: number) => {
+    if (isOutOfStock) return;
     if (val < 1) return;
     if (val > product.stockCount) return;
     setQuantity(val);
@@ -120,6 +132,14 @@ export default function ProductDetailModal({
 
   const handleAdd = () => {
     setSelectionError(null);
+    if (isOutOfStock) {
+      setSelectionError("This article is currently out of stock and cannot be added to your cart.");
+      return;
+    }
+    if (quantity < 1 || quantity > product.stockCount) {
+      setSelectionError(`Only ${product.stockCount} unit(s) available in stock.`);
+      return;
+    }
     if (!selectedSize) {
       setSelectionError("Please select a size before continuing.");
       return;
@@ -138,6 +158,14 @@ export default function ProductDetailModal({
 
   const handleBuyNow = () => {
     setSelectionError(null);
+    if (isOutOfStock) {
+      setSelectionError("This article is currently out of stock and cannot be purchased.");
+      return;
+    }
+    if (quantity < 1 || quantity > product.stockCount) {
+      setSelectionError(`Only ${product.stockCount} unit(s) available in stock.`);
+      return;
+    }
     if (!selectedSize) {
       setSelectionError("Please select a size before buying.");
       return;
@@ -153,8 +181,6 @@ export default function ProductDetailModal({
     }
     onClose();
   };
-
-  const isOutOfStock = product.stockCount === 0 || !product.isAvailable;
 
   return (
     <div className="fixed inset-0 z-50 overflow-y-auto flex items-center justify-center p-3 sm:p-5">
@@ -417,9 +443,20 @@ export default function ProductDetailModal({
                 <span className="text-[10px] font-mono uppercase tracking-widest font-bold px-2 py-0.5 rounded bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
                   {product.category}
                 </span>
-                {product.stockCount > 0 && product.stockCount <= 10 && (
+                {isOutOfStock ? (
+                  <span
+                    id="modal-out-of-stock-pill"
+                    className="text-[10px] font-mono uppercase tracking-wider font-bold px-2.5 py-0.5 rounded bg-rose-500/15 text-rose-400 border border-rose-500/35"
+                  >
+                    Out of Stock
+                  </span>
+                ) : product.stockCount <= 10 ? (
                   <span className="text-[10px] font-mono uppercase tracking-wider font-bold px-2 py-0.5 rounded bg-amber-500/10 text-amber-400 border border-amber-500/20">
                     Only {product.stockCount} left
+                  </span>
+                ) : (
+                  <span className="text-[10px] font-mono uppercase tracking-wider font-bold px-2 py-0.5 rounded bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
+                    In Stock ({product.stockCount})
                   </span>
                 )}
               </div>
@@ -887,12 +924,15 @@ export default function ProductDetailModal({
 
             {isOutOfStock ? (
               <div
-                className={`w-full p-4 rounded-2xl flex items-center justify-center gap-2 font-display font-semibold text-sm cursor-not-allowed ${
-                  isDark ? "bg-zinc-900 text-zinc-500 border border-zinc-800" : "bg-zinc-100 text-zinc-400"
+                id="modal-out-of-stock-banner"
+                className={`w-full p-4 rounded-2xl flex items-center justify-center gap-2 font-display font-bold text-sm cursor-not-allowed ${
+                  isDark
+                    ? "bg-rose-950/40 text-rose-300 border border-rose-500/40"
+                    : "bg-rose-50 text-rose-700 border border-rose-200"
                 }`}
               >
-                <AlertTriangle className="w-4 h-4" />
-                This Article is Currently Sold Out
+                <AlertTriangle className="w-4 h-4 text-rose-500 shrink-0" />
+                <span>Out of Stock — This Article is Currently Unavailable</span>
               </div>
             ) : (
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">

@@ -108,11 +108,16 @@ export default function ProductCard({
 
         {/* Status indicator overlay */}
         {isOutOfStock ? (
-          <div className={`absolute inset-0 backdrop-blur-3xs flex flex-col items-center justify-center gap-1.5 p-4 ${
-            isDark ? "bg-zinc-950/75" : "bg-white/70"
-          }`}>
-            <Ban className="w-6 h-6 text-zinc-500" />
-            <span className={`font-display font-bold text-xs uppercase tracking-wider ${isDark ? "text-zinc-400" : "text-zinc-700"}`}>Sold Out</span>
+          <div
+            id={`out-of-stock-badge-${product.id}`}
+            className={`absolute inset-0 backdrop-blur-3xs flex flex-col items-center justify-center gap-2 p-4 ${
+              isDark ? "bg-zinc-950/75" : "bg-white/75"
+            }`}
+          >
+            <Ban className="w-6 h-6 text-rose-500" />
+            <span className="px-3 py-1 rounded-full bg-rose-600 text-white font-display font-bold text-xs uppercase tracking-wider shadow-md">
+              Out of Stock
+            </span>
           </div>
         ) : product.stockCount < 5 ? (
           <div

@@ -6,7 +6,7 @@ import {
   ChevronDown, ChevronUp, BarChart3, ShieldCheck, Lock, Building2, Store, Truck, Send, 
   Copy, ArrowUpRight, ArrowDownRight, Zap, Flame, Award, Filter, Search, Calendar, 
   Phone, Mail, MapPin, ExternalLink, Info, CheckCheck, ArrowRight, User, Layers, Tag,
-  Eye, CheckSquare, Sparkles, MessageCircle, X, Star, MessageSquarePlus, UserCheck
+  Eye, CheckSquare, Sparkles, MessageCircle, X, Star, MessageSquarePlus, UserCheck, Ban
 } from "lucide-react";
 import {
   ResponsiveContainer,
@@ -32,7 +32,14 @@ import {
   getProductColorImage,
   getProductBackImage,
 } from "../data";
-import { getAuthHeaders, normalizePhone, verifyOrderPaymentAdmin } from "../dbClient";
+import {
+  deleteProductDoc,
+  getAuthHeaders,
+  normalizePhone,
+  saveProductDoc,
+  updateProductStockDoc,
+  verifyOrderPaymentAdmin,
+} from "../dbClient";
 import OrderHistory from "./OrderHistory";
 import { generateOrderPDF } from "../utils/generateOrderPDF";
 
@@ -47,6 +54,9 @@ interface MerchantPortalProps {
   brandName: string;
   merchantWhatsApp: string;
   onUpdateProducts: (products: Product[]) => void;
+  onUpdateProductStock?: (productId: string, stockCount: number) => Promise<Product>;
+  onSaveCatalogueProduct?: (product: Product, isNew: boolean) => Promise<Product>;
+  onDeleteCatalogueProduct?: (productId: string) => Promise<void>;
   onUpdateOrders: (orders: Order[]) => void;
   onUpdateOrderDispatch?: (orderId: string, dispatchStatus: OrderDispatchStatus) => void;
   onUpdateCalculator: (calc: ResellerCalculator) => void;
@@ -86,6 +96,9 @@ export default function MerchantPortal({
   brandName,
   merchantWhatsApp,
   onUpdateProducts,
+  onUpdateProductStock,
+  onSaveCatalogueProduct,
+  onDeleteCatalogueProduct,
   onUpdateOrders,
   onUpdateOrderDispatch,
   onUpdateCalculator,
@@ -354,17 +367,158 @@ export default function MerchantPortal({
   const [formArtBackImage, setFormArtBackImage] = useState("");
   const [formArtBasePrice, setFormArtBasePrice] = useState(650); // Wholesale cost from brand
   const [formArtPrice, setFormArtPrice] = useState(1590); // Retail price for customer
+  const [formArtStockCount, setFormArtStockCount] = useState<string>("25");
   const [formIsFeatured, setFormIsFeatured] = useState<boolean>(false); // Storefront Hero Slideshow toggle
+  const [catalogueFormError, setCatalogueFormError] = useState<string | null>(null);
+  const [isSavingCatalogue, setIsSavingCatalogue] = useState<boolean>(false);
+
+  // Per-Product Inventory Management State (PostgreSQL-confirmed updates only)
+  const [stockDrafts, setStockDrafts] = useState<Record<string, string>>({});
+  const [savingStockIds, setSavingStockIds] = useState<Record<string, boolean>>({});
+  const [stockCardErrors, setStockCardErrors] = useState<Record<string, string>>({});
+  const [deletingConfirmId, setDeletingConfirmId] = useState<string | null>(null);
+  const [deletingProductId, setDeletingProductId] = useState<string | null>(null);
+  const [inventoryNotice, setInventoryNotice] = useState<{
+    type: "success" | "error";
+    title: string;
+    message: string;
+  } | null>(null);
+
+  React.useEffect(() => {
+    setStockDrafts((prev) => {
+      const next: Record<string, string> = {};
+      for (const p of products) {
+        if (savingStockIds[p.id] && prev[p.id] !== undefined) {
+          next[p.id] = prev[p.id];
+        } else {
+          next[p.id] = String(p.stockCount);
+        }
+      }
+      return next;
+    });
+  }, [products]);
+
+  React.useEffect(() => {
+    if (!inventoryNotice) return;
+    const timer = window.setTimeout(() => setInventoryNotice(null), 5000);
+    return () => window.clearTimeout(timer);
+  }, [inventoryNotice]);
+
+  const validateStockInput = (
+    raw: string
+  ): { ok: true; value: number } | { ok: false; error: string } => {
+    const trimmed = String(raw ?? "").trim();
+    if (!trimmed) {
+      return { ok: false, error: "Enter a whole-number stock quantity (0 or greater)." };
+    }
+    const parsed = Number(trimmed);
+    if (!Number.isFinite(parsed) || !Number.isInteger(parsed) || parsed < 0) {
+      return {
+        ok: false,
+        error: "Negative or decimal stock quantities are not allowed.",
+      };
+    }
+    return { ok: true, value: parsed };
+  };
+
+  const commitProductStockToPostgres = async (
+    product: Product,
+    nextStockCount: number,
+    actionLabel: "save" | "out_of_stock" | "restock"
+  ) => {
+    if (!Number.isInteger(nextStockCount) || nextStockCount < 0) {
+      setStockCardErrors((prev) => ({
+        ...prev,
+        [product.id]: "Negative stock quantities are not allowed.",
+      }));
+      return;
+    }
+
+    setStockCardErrors((prev) => {
+      const copy = { ...prev };
+      delete copy[product.id];
+      return copy;
+    });
+    setSavingStockIds((prev) => ({ ...prev, [product.id]: true }));
+
+    try {
+      const updatedProduct = onUpdateProductStock
+        ? await onUpdateProductStock(product.id, nextStockCount)
+        : await updateProductStockDoc(product.id, nextStockCount);
+
+      if (!onUpdateProductStock) {
+        onUpdateProducts(
+          products.map((item) => (item.id === product.id ? updatedProduct : item))
+        );
+      }
+
+      setStockDrafts((prev) => ({
+        ...prev,
+        [product.id]: String(updatedProduct.stockCount),
+      }));
+
+      const isNowAvailable = updatedProduct.isAvailable && updatedProduct.stockCount > 0;
+      const title =
+        actionLabel === "out_of_stock"
+          ? "Marked Out of Stock"
+          : actionLabel === "restock"
+          ? "Article Restocked"
+          : "Stock Updated";
+      const message =
+        updatedProduct.stockCount === 0 || !isNowAvailable
+          ? `"${updatedProduct.name}" is now Out of Stock (0 units) in PostgreSQL.`
+          : `"${updatedProduct.name}" stock saved at ${updatedProduct.stockCount} unit${updatedProduct.stockCount === 1 ? "" : "s"} (Available) in PostgreSQL.`;
+
+      setInventoryNotice({
+        type: "success",
+        title,
+        message,
+      });
+    } catch (err: any) {
+      setStockDrafts((prev) => ({
+        ...prev,
+        [product.id]: String(product.stockCount),
+      }));
+      const errMsg = err?.message || "Failed to persist stock update to PostgreSQL.";
+      setStockCardErrors((prev) => ({ ...prev, [product.id]: errMsg }));
+      setInventoryNotice({
+        type: "error",
+        title: "Stock Update Failed",
+        message: errMsg,
+      });
+    } finally {
+      setSavingStockIds((prev) => {
+        const copy = { ...prev };
+        delete copy[product.id];
+        return copy;
+      });
+    }
+  };
 
   // Toggle article featured status in Storefront Hero Slideshow
-  const handleToggleFeaturedArticle = (productId: string) => {
-    const updated = products.map((p) => {
-      if (p.id === productId) {
-        return { ...p, isFeatured: !p.isFeatured };
+  const handleToggleFeaturedArticle = async (productId: string) => {
+    const target = products.find((p) => p.id === productId);
+    if (!target) return;
+    const toggledProduct: Product = { ...target, isFeatured: !target.isFeatured };
+    try {
+      const saved = onSaveCatalogueProduct
+        ? await onSaveCatalogueProduct(toggledProduct, false)
+        : await saveProductDoc(toggledProduct);
+      if (!onSaveCatalogueProduct) {
+        onUpdateProducts(products.map((p) => (p.id === productId ? saved : p)));
       }
-      return p;
-    });
-    onUpdateProducts(updated);
+      setInventoryNotice({
+        type: "success",
+        title: saved.isFeatured ? "Added to Hero Slideshow" : "Removed from Hero Slideshow",
+        message: `"${saved.name}" updated in PostgreSQL.`,
+      });
+    } catch (err: any) {
+      setInventoryNotice({
+        type: "error",
+        title: "Hero Update Failed",
+        message: err?.message || "Could not update hero slideshow status.",
+      });
+    }
   };
 
   // Sizes Available in Form (Multi-Select)
@@ -483,9 +637,11 @@ Please confirm that you have this size and color ready for handover. Thank you!`
       setFormArtBackImage(productToEdit.backImage || getProductBackImage(productToEdit) || "");
       setFormArtBasePrice(productToEdit.basePrice);
       setFormArtPrice(productToEdit.price);
+      setFormArtStockCount(String(productToEdit.stockCount));
       setFormSelectedSizes(productToEdit.sizes || ["S", "M", "L", "XL", "XXL"]);
       setFormColors(productToEdit.colors || [{ name: "Pitch Black", hex: "#121212" }]);
       setFormIsFeatured(productToEdit.isFeatured ?? false);
+      setCatalogueFormError(null);
     } else {
       setEditingProduct(null);
       setFormIsNewBrand(false);
@@ -509,12 +665,14 @@ Please confirm that you have this size and color ready for handover. Thank you!`
       setFormArtBackImage("");
       setFormArtBasePrice(650);
       setFormArtPrice(1590);
+      setFormArtStockCount("25");
       setFormSelectedSizes(["S", "M", "L", "XL", "XXL"]);
       setFormColors([
         { name: "Pitch Black", hex: "#121212" },
         { name: "Cream White", hex: "#F5F2EB" }
       ]);
       setFormIsFeatured(false);
+      setCatalogueFormError(null);
     }
     setIsCatalogueModalOpen(true);
   };
@@ -565,20 +723,33 @@ Please confirm that you have this size and color ready for handover. Thank you!`
     setFormColors(formColors.filter((c) => c.name !== colorName));
   };
 
-  // Save Article Catalogue Entry
-  const handleSaveCatalogueProduct = (e: React.FormEvent) => {
+  // Save Article Catalogue Entry (persists to PostgreSQL before notifying/closing)
+  const handleSaveCatalogueProduct = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isSavingCatalogue) return;
+    setCatalogueFormError(null);
+
     if (!formArtName.trim() || !formArtDesc.trim()) {
-      alert("Please enter the article title and fabric/sizing description.");
+      setCatalogueFormError("Please enter the article title and fabric/sizing description.");
       return;
     }
     if (formSelectedSizes.length === 0) {
-      alert("Please select at least one available size.");
+      setCatalogueFormError("Please select at least one available size.");
       return;
     }
     if (formColors.length === 0) {
-      alert("Please configure at least one available color.");
+      setCatalogueFormError("Please configure at least one available color.");
       return;
+    }
+
+    let createdStockCount = 0;
+    if (!editingProduct) {
+      const stockCheck = validateStockInput(formArtStockCount);
+      if (!stockCheck.ok) {
+        setCatalogueFormError((stockCheck as { ok: false; error: string }).error);
+        return;
+      }
+      createdStockCount = stockCheck.value;
     }
 
     let finalBrandId = formSelectedBrandId;
@@ -593,7 +764,7 @@ Please confirm that you have this size and color ready for handover. Thank you!`
     // If adding a new brand partner, register it in brandPartners
     if (formIsNewBrand) {
       if (!formBrandName.trim() || !formBrandContact.trim()) {
-        alert("Please provide the Shop/Brand name and a contact person.");
+        setCatalogueFormError("Please provide the Shop/Brand name and a contact person.");
         return;
       }
       finalBrandId = `brand_${Date.now()}`;
@@ -615,8 +786,11 @@ Please confirm that you have this size and color ready for handover. Thank you!`
         email: finalEmail,
         location: finalLocation,
         leadTimeDays: Number(formBrandLeadTime) || 2,
-        minimumOrderQty: 1, // On-demand zero pre-stock!
-        marginSplitPercent: Math.round(((formArtPrice - formArtBasePrice) / formArtPrice) * 100),
+        minimumOrderQty: 1,
+        marginSplitPercent:
+          formArtPrice > 0
+            ? Math.round(((formArtPrice - formArtBasePrice) / formArtPrice) * 100)
+            : 0,
       };
       onUpdateBrandPartners([...brandPartners, newBrand]);
     } else {
@@ -638,12 +812,14 @@ Please confirm that you have this size and color ready for handover. Thank you!`
       "https://images.unsplash.com/photo-1521572267360-ee0c2909d518?q=80&w=800";
     const resolvedBackImage = formArtBackImage.trim();
 
+    let targetProduct: Product;
     if (editingProduct) {
-      const extraImages = (editingProduct.images || []).filter(
+      const liveExisting = products.find((p) => p.id === editingProduct.id) || editingProduct;
+      const extraImages = (liveExisting.images || []).filter(
         (img) =>
           img &&
-          img !== editingProduct.images?.[0] &&
-          img !== editingProduct.backImage &&
+          img !== liveExisting.images?.[0] &&
+          img !== liveExisting.backImage &&
           img !== resolvedFrontImage &&
           img !== resolvedBackImage
       );
@@ -652,54 +828,49 @@ Please confirm that you have this size and color ready for handover. Thank you!`
           ? [resolvedFrontImage, resolvedBackImage, ...extraImages]
           : [resolvedFrontImage, ...extraImages];
 
-      const updated = products.map((p) => {
-        if (p.id === editingProduct.id) {
-          const { backImage: _prevBack, ...baseRest } = p;
-          return {
-            ...baseRest,
-            name: formArtName.trim(),
-            collection: formArtCollection,
-            category: formArtCategory,
-            sku: formArtSku.trim() || p.sku,
-            description: formArtDesc.trim(),
-            basePrice: Number(formArtBasePrice),
-            price: Number(formArtPrice),
-            sizes: formSelectedSizes,
-            colors: formColors.map((col, idx) =>
-              idx === 0
-                ? {
-                    ...col,
-                    image: resolvedFrontImage,
-                    ...(resolvedBackImage ? { backImage: resolvedBackImage } : {}),
-                  }
-                : col
-            ),
-            images: nextImages,
-            ...(resolvedBackImage ? { backImage: resolvedBackImage } : {}),
-            isAvailable: true,
-            stockCount: 999, // On-demand available!
-            brandId: finalBrandId,
-            brandName: finalBrandName,
-            brandShopName: finalShopName,
-            brandContactPerson: finalContact,
-            brandPhone: finalPhone,
-            brandWhatsapp: finalWhatsapp,
-            brandLocation: finalLocation,
-            brandEmail: finalEmail,
-            sourcingLeadTime: `${formBrandLeadTime} days on-demand`,
-            isFeatured: formIsFeatured,
-          };
-        }
-        return p;
-      });
-      onUpdateProducts(updated);
+      const { backImage: _prevBack, ...baseRest } = liveExisting;
+      targetProduct = {
+        ...baseRest,
+        name: formArtName.trim(),
+        collection: formArtCollection,
+        category: formArtCategory,
+        sku: formArtSku.trim() || liveExisting.sku,
+        description: formArtDesc.trim(),
+        basePrice: Number(formArtBasePrice),
+        price: Number(formArtPrice),
+        sizes: formSelectedSizes,
+        colors: formColors.map((col, idx) =>
+          idx === 0
+            ? {
+                ...col,
+                image: resolvedFrontImage,
+                ...(resolvedBackImage ? { backImage: resolvedBackImage } : {}),
+              }
+            : col
+        ),
+        images: nextImages,
+        ...(resolvedBackImage ? { backImage: resolvedBackImage } : {}),
+        // Preserve live inventory & availability during ordinary product detail edits
+        isAvailable: liveExisting.stockCount > 0 ? liveExisting.isAvailable : false,
+        stockCount: liveExisting.stockCount,
+        brandId: finalBrandId,
+        brandName: finalBrandName,
+        brandShopName: finalShopName,
+        brandContactPerson: finalContact,
+        brandPhone: finalPhone,
+        brandWhatsapp: finalWhatsapp,
+        brandLocation: finalLocation,
+        brandEmail: finalEmail,
+        sourcingLeadTime: `${formBrandLeadTime} days on-demand`,
+        isFeatured: formIsFeatured,
+      };
     } else {
       const nextImages =
         resolvedBackImage && resolvedBackImage !== resolvedFrontImage
           ? [resolvedFrontImage, resolvedBackImage]
           : [resolvedFrontImage];
 
-      const newProduct: Product = {
+      targetProduct = {
         id: `prod_${Date.now()}`,
         name: formArtName.trim(),
         collection: formArtCollection,
@@ -720,8 +891,9 @@ Please confirm that you have this size and color ready for handover. Thank you!`
         ),
         images: nextImages,
         ...(resolvedBackImage ? { backImage: resolvedBackImage } : {}),
-        isAvailable: true,
-        stockCount: 999, // On-demand unlimited capacity
+        isAvailable: createdStockCount > 0,
+        stockCount: createdStockCount,
+        initialStock: createdStockCount,
         brandId: finalBrandId,
         brandName: finalBrandName,
         brandShopName: finalShopName,
@@ -733,15 +905,63 @@ Please confirm that you have this size and color ready for handover. Thank you!`
         sourcingLeadTime: `${formBrandLeadTime} days on-demand`,
         isFeatured: formIsFeatured,
       };
-      onUpdateProducts([newProduct, ...products]);
     }
 
-    setIsCatalogueModalOpen(false);
+    try {
+      setIsSavingCatalogue(true);
+      const saved = onSaveCatalogueProduct
+        ? await onSaveCatalogueProduct(targetProduct, !editingProduct)
+        : await saveProductDoc(targetProduct);
+
+      if (!onSaveCatalogueProduct) {
+        onUpdateProducts(
+          editingProduct
+            ? products.map((p) => (p.id === saved.id ? saved : p))
+            : [saved, ...products]
+        );
+      }
+
+      setInventoryNotice({
+        type: "success",
+        title: editingProduct ? "Article Details Updated" : "Article Created",
+        message: `"${saved.name}" (${saved.stockCount} in stock • ${
+          saved.isAvailable && saved.stockCount > 0 ? "Available" : "Out of Stock"
+        }) saved to PostgreSQL.`,
+      });
+      setIsCatalogueModalOpen(false);
+    } catch (err: any) {
+      setCatalogueFormError(
+        err?.message || "Failed to save article details to PostgreSQL. Please retry."
+      );
+    } finally {
+      setIsSavingCatalogue(false);
+    }
   };
 
-  const handleDeleteProduct = (productId: string) => {
-    if (confirm("Remove this article from the customer storefront?")) {
-      onUpdateProducts(products.filter((p) => p.id !== productId));
+  const handleDeleteProduct = async (product: Product) => {
+    if (deletingProductId) return;
+    try {
+      setDeletingProductId(product.id);
+      if (onDeleteCatalogueProduct) {
+        await onDeleteCatalogueProduct(product.id);
+      } else {
+        await deleteProductDoc(product.id);
+        onUpdateProducts(products.filter((p) => p.id !== product.id));
+      }
+      setDeletingConfirmId(null);
+      setInventoryNotice({
+        type: "success",
+        title: "Article Deleted",
+        message: `"${product.name}" removed from active storefront catalogue. Historical orders remain preserved.`,
+      });
+    } catch (err: any) {
+      setInventoryNotice({
+        type: "error",
+        title: "Delete Failed",
+        message: err?.message || "Could not remove article from PostgreSQL.",
+      });
+    } finally {
+      setDeletingProductId(null);
     }
   };
 
@@ -1263,6 +1483,44 @@ Please confirm that you have this size and color ready for handover. Thank you!`
             </div>
           </div>
 
+          {/* PostgreSQL-Confirmed Inventory & Catalogue Feedback Banner */}
+          {inventoryNotice && (
+            <div
+              id="merchant-inventory-toast"
+              role="status"
+              aria-live="polite"
+              className={`p-3.5 rounded-2xl border flex items-center justify-between gap-3 animate-in fade-in duration-200 ${
+                inventoryNotice.type === "success"
+                  ? isDark
+                    ? "bg-emerald-950/60 border-emerald-500/40 text-emerald-200"
+                    : "bg-emerald-50 border-emerald-300 text-emerald-950"
+                  : isDark
+                  ? "bg-rose-950/60 border-rose-500/40 text-rose-200"
+                  : "bg-rose-50 border-rose-300 text-rose-950"
+              }`}
+            >
+              <div className="flex items-center gap-2.5 min-w-0">
+                {inventoryNotice.type === "success" ? (
+                  <CheckCircle className="w-4 h-4 text-emerald-400 shrink-0" />
+                ) : (
+                  <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />
+                )}
+                <div className="text-xs font-mono">
+                  <span className="font-bold mr-1.5">{inventoryNotice.title}:</span>
+                  <span>{inventoryNotice.message}</span>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setInventoryNotice(null)}
+                className="p-1 rounded-lg opacity-70 hover:opacity-100 cursor-pointer shrink-0"
+                title="Dismiss notification"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+
           {/* VIEW 1: ARTICLES & SOURCING MATRIX */}
           {catalogueView === "articles" && (
             <div className="space-y-4">
@@ -1367,37 +1625,245 @@ Please confirm that you have this size and color ready for handover. Thank you!`
                                 )}
                               </div>
                               <div className="absolute bottom-3 right-3">
-                                <span className="px-2.5 py-0.5 rounded-full text-[10px] font-mono font-bold bg-emerald-500 text-white">
-                                  {hasBackView ? "2 Photos" : "On-Demand"}
-                                </span>
+                                {(() => {
+                                  const isAvailableNow = p.isAvailable && p.stockCount > 0;
+                                  return (
+                                    <span
+                                      className={`px-2.5 py-0.5 rounded-full text-[10px] font-mono font-bold shadow-sm ${
+                                        isAvailableNow
+                                          ? "bg-emerald-500 text-zinc-950"
+                                          : "bg-rose-600 text-white"
+                                      }`}
+                                    >
+                                      {isAvailableNow
+                                        ? `Available • ${p.stockCount} left`
+                                        : "Out of Stock"}
+                                    </span>
+                                  );
+                                })()}
                               </div>
                             </div>
 
                             {/* Article Info */}
                             <div className="p-5 space-y-4">
-                              <div>
-                                <h4 className="font-display font-bold text-lg text-white leading-snug">{p.name}</h4>
-                                <span className="text-[10px] font-mono text-zinc-400">SKU: {p.sku || "N/A"}</span>
+                              <div className="flex items-start justify-between gap-2">
+                                <div>
+                                  <h4
+                                    className={`font-display font-bold text-lg leading-snug ${
+                                      isDark ? "text-white" : "text-zinc-900"
+                                    }`}
+                                  >
+                                    {p.name}
+                                  </h4>
+                                  <span className="text-[10px] font-mono text-zinc-400">
+                                    SKU: {p.sku || "N/A"}
+                                  </span>
+                                </div>
+                                {(() => {
+                                  const isAvailableNow = p.isAvailable && p.stockCount > 0;
+                                  return (
+                                    <span
+                                      id={`merchant-stock-status-${p.id}`}
+                                      className={`px-2.5 py-1 rounded-xl text-[10px] font-mono font-bold uppercase tracking-wider shrink-0 border ${
+                                        isAvailableNow
+                                          ? isDark
+                                            ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/35"
+                                            : "bg-emerald-50 text-emerald-700 border-emerald-300"
+                                          : isDark
+                                          ? "bg-rose-500/15 text-rose-300 border-rose-500/40"
+                                          : "bg-rose-50 text-rose-700 border-rose-300"
+                                      }`}
+                                    >
+                                      {isAvailableNow ? "Available" : "Out of Stock"}
+                                    </span>
+                                  );
+                                })()}
                               </div>
 
-                              <p className="text-xs text-zinc-400 line-clamp-2 leading-relaxed font-sans">
+                              <p className={`text-xs line-clamp-2 leading-relaxed font-sans ${isDark ? "text-zinc-400" : "text-zinc-600"}`}>
                                 {p.description}
                               </p>
 
                               {/* Sourcing Partner & Contact Box */}
-                              <div className="p-3.5 rounded-2xl bg-zinc-950/80 border border-zinc-800 text-xs font-mono space-y-1.5">
-                                <div className="flex items-center justify-between text-amber-400 font-bold">
+                              <div
+                                className={`p-3.5 rounded-2xl border text-xs font-mono space-y-1.5 ${
+                                  isDark
+                                    ? "bg-zinc-950/80 border-zinc-800"
+                                    : "bg-zinc-50 border-zinc-200"
+                                }`}
+                              >
+                                <div className="flex items-center justify-between text-amber-500 font-bold">
                                   <span className="flex items-center gap-1.5">
                                     <Store className="w-3.5 h-3.5" />
                                     {bName}
                                   </span>
                                   <span className="text-[10px] text-zinc-400">{bLoc}</span>
                                 </div>
-                                <div className="text-[11px] text-zinc-300 flex items-center justify-between">
-                                  <span>Contact: <strong className="text-white">{bContact}</strong></span>
+                                <div
+                                  className={`text-[11px] flex items-center justify-between ${
+                                    isDark ? "text-zinc-300" : "text-zinc-700"
+                                  }`}
+                                >
+                                  <span>
+                                    Contact:{" "}
+                                    <strong className={isDark ? "text-white" : "text-zinc-900"}>
+                                      {bContact}
+                                    </strong>
+                                  </span>
                                   <span className="text-zinc-400">{bPhone}</span>
                                 </div>
                               </div>
+
+                              {/* Inventory & Stock Management Controls */}
+                              {(() => {
+                                const isAvailableNow = p.isAvailable && p.stockCount > 0;
+                                const isSavingThis = Boolean(savingStockIds[p.id]);
+                                const draftVal = stockDrafts[p.id] ?? String(p.stockCount);
+                                const cardError = stockCardErrors[p.id];
+
+                                return (
+                                  <div
+                                    id={`merchant-inventory-controls-${p.id}`}
+                                    className={`p-3.5 rounded-2xl border space-y-2.5 text-xs font-mono ${
+                                      isDark
+                                        ? "bg-zinc-950/85 border-zinc-800"
+                                        : "bg-zinc-50 border-zinc-200"
+                                    }`}
+                                  >
+                                    <div className="flex items-center justify-between gap-2">
+                                      <span className="text-[10px] uppercase font-bold tracking-wider text-zinc-400">
+                                        Stock Inventory
+                                      </span>
+                                      <span
+                                        id={`merchant-stock-count-${p.id}`}
+                                        className={`text-xs font-bold ${
+                                          isAvailableNow
+                                            ? isDark
+                                              ? "text-emerald-400"
+                                              : "text-emerald-700"
+                                            : isDark
+                                            ? "text-rose-400"
+                                            : "text-rose-700"
+                                        }`}
+                                      >
+                                        Current: {p.stockCount} unit{p.stockCount === 1 ? "" : "s"}
+                                      </span>
+                                    </div>
+
+                                    <div className="flex items-center gap-2">
+                                      <input
+                                        id={`merchant-stock-input-${p.id}`}
+                                        type="number"
+                                        min={0}
+                                        step={1}
+                                        disabled={isSavingThis}
+                                        value={draftVal}
+                                        onChange={(e) => {
+                                          const val = e.target.value;
+                                          setStockDrafts((prev) => ({ ...prev, [p.id]: val }));
+                                          if (stockCardErrors[p.id]) {
+                                            setStockCardErrors((prev) => {
+                                              const copy = { ...prev };
+                                              delete copy[p.id];
+                                              return copy;
+                                            });
+                                          }
+                                        }}
+                                        aria-label={`Stock quantity for ${p.name}`}
+                                        className={`w-24 px-2.5 py-1.5 rounded-xl border text-xs font-bold outline-none focus:border-amber-400 disabled:opacity-50 ${
+                                          isDark
+                                            ? "bg-zinc-900 border-zinc-700 text-white"
+                                            : "bg-white border-zinc-300 text-zinc-900"
+                                        }`}
+                                      />
+                                      <button
+                                        id={`merchant-save-stock-${p.id}`}
+                                        type="button"
+                                        disabled={isSavingThis}
+                                        onClick={() => {
+                                          const check = validateStockInput(draftVal);
+                                          if (!check.ok) {
+                                            setStockCardErrors((prev) => ({
+                                              ...prev,
+                                              [p.id]: (check as { ok: false; error: string }).error,
+                                            }));
+                                            return;
+                                          }
+                                          void commitProductStockToPostgres(p, check.value, "save");
+                                        }}
+                                        className="flex-1 px-3 py-1.5 rounded-xl text-[11px] font-bold bg-amber-400 hover:bg-amber-300 text-zinc-950 transition-all flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+                                      >
+                                        {isSavingThis ? (
+                                          <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                                        ) : (
+                                          <Save className="w-3.5 h-3.5" />
+                                        )}
+                                        <span>Save Stock</span>
+                                      </button>
+                                    </div>
+
+                                    <div className="grid grid-cols-2 gap-2">
+                                      <button
+                                        id={`merchant-mark-oos-${p.id}`}
+                                        type="button"
+                                        disabled={isSavingThis || (!p.isAvailable && p.stockCount === 0)}
+                                        onClick={() => {
+                                          setStockDrafts((prev) => ({ ...prev, [p.id]: "0" }));
+                                          void commitProductStockToPostgres(p, 0, "out_of_stock");
+                                        }}
+                                        className={`px-2.5 py-1.5 rounded-xl text-[10px] font-bold border transition-all flex items-center justify-center gap-1 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
+                                          isDark
+                                            ? "bg-rose-500/10 hover:bg-rose-500/20 text-rose-300 border-rose-500/30"
+                                            : "bg-rose-50 hover:bg-rose-100 text-rose-700 border-rose-200"
+                                        }`}
+                                      >
+                                        <Ban className="w-3 h-3 shrink-0" />
+                                        <span>Mark Out of Stock</span>
+                                      </button>
+
+                                      <button
+                                        id={`merchant-restock-${p.id}`}
+                                        type="button"
+                                        disabled={isSavingThis}
+                                        onClick={() => {
+                                          const check = validateStockInput(draftVal);
+                                          if (!check.ok) {
+                                            setStockCardErrors((prev) => ({
+                                              ...prev,
+                                              [p.id]: (check as { ok: false; error: string }).error,
+                                            }));
+                                            return;
+                                          }
+                                          const targetStock = check.value > 0 ? check.value : 10;
+                                          setStockDrafts((prev) => ({
+                                            ...prev,
+                                            [p.id]: String(targetStock),
+                                          }));
+                                          void commitProductStockToPostgres(p, targetStock, "restock");
+                                        }}
+                                        title="Restock using the entered stock quantity (or 10 if currently 0) and mark Available"
+                                        className={`px-2.5 py-1.5 rounded-xl text-[10px] font-bold border transition-all flex items-center justify-center gap-1 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
+                                          isDark
+                                            ? "bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-300 border-emerald-500/30"
+                                            : "bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border-emerald-200"
+                                        }`}
+                                      >
+                                        <CheckCircle className="w-3 h-3 shrink-0" />
+                                        <span>Restock / Mark Available</span>
+                                      </button>
+                                    </div>
+
+                                    {cardError && (
+                                      <div
+                                        role="alert"
+                                        className="text-[10px] text-rose-400 font-bold leading-snug pt-0.5"
+                                      >
+                                        {cardError}
+                                      </div>
+                                    )}
+                                  </div>
+                                );
+                              })()}
 
                               {/* Sizes Available */}
                               <div className="space-y-1.5">
@@ -1408,7 +1874,11 @@ Please confirm that you have this size and color ready for handover. Thank you!`
                                   {p.sizes.map((sz) => (
                                     <span
                                       key={sz}
-                                      className="px-2 py-0.5 rounded-lg text-xs font-mono font-bold bg-zinc-800 text-zinc-200 border border-zinc-700"
+                                      className={`px-2 py-0.5 rounded-lg text-xs font-mono font-bold border ${
+                                        isDark
+                                          ? "bg-zinc-800 text-zinc-200 border-zinc-700"
+                                          : "bg-zinc-100 text-zinc-800 border-zinc-200"
+                                      }`}
                                     >
                                       {sz}
                                     </span>
@@ -1422,7 +1892,7 @@ Please confirm that you have this size and color ready for handover. Thank you!`
                                   <span className="uppercase text-zinc-400 font-bold">
                                     Colours (Click to Preview):
                                   </span>
-                                  <span className="text-amber-400 font-bold">
+                                  <span className="text-amber-500 font-bold">
                                     {activeColor}
                                   </span>
                                 </div>
@@ -1436,8 +1906,10 @@ Please confirm that you have this size and color ready for handover. Thank you!`
                                         onClick={() => setCardSelectedColors((prev) => ({ ...prev, [p.id]: c.name }))}
                                         className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl text-[10px] font-mono transition-all cursor-pointer ${
                                           isSelected
-                                            ? "bg-amber-400/20 text-amber-300 border border-amber-400/60 shadow-sm"
-                                            : "bg-zinc-950/80 border border-zinc-800 text-zinc-400 hover:text-white hover:border-zinc-700"
+                                            ? "bg-amber-400/20 text-amber-400 border border-amber-400/60 shadow-sm"
+                                            : isDark
+                                            ? "bg-zinc-950/80 border border-zinc-800 text-zinc-400 hover:text-white hover:border-zinc-700"
+                                            : "bg-zinc-50 border border-zinc-200 text-zinc-600 hover:text-zinc-900"
                                         }`}
                                         title={`Switch article preview to ${c.name}`}
                                       >
@@ -1447,7 +1919,7 @@ Please confirm that you have this size and color ready for handover. Thank you!`
                                           }`}
                                           style={{ backgroundColor: c.hex }}
                                         />
-                                        <span className={isSelected ? "font-bold text-white" : ""}>{c.name}</span>
+                                        <span className={isSelected ? (isDark ? "font-bold text-white" : "font-bold text-zinc-900") : ""}>{c.name}</span>
                                       </button>
                                     );
                                   })}
@@ -1455,15 +1927,15 @@ Please confirm that you have this size and color ready for handover. Thank you!`
                               </div>
 
                               {/* Sourcing Cost & Retail Price Grid */}
-                              <div className="grid grid-cols-2 gap-2 text-xs font-mono pt-2 border-t border-zinc-800">
-                                <div className="p-2.5 rounded-xl bg-zinc-950/60 border border-zinc-800">
+                              <div className={`grid grid-cols-2 gap-2 text-xs font-mono pt-2 border-t ${isDark ? "border-zinc-800" : "border-zinc-200"}`}>
+                                <div className={`p-2.5 rounded-xl border ${isDark ? "bg-zinc-950/60 border-zinc-800" : "bg-zinc-50 border-zinc-200"}`}>
                                   <span className="text-[9px] uppercase text-zinc-400 block font-bold">Wholesale Sourcing</span>
-                                  <span className="text-zinc-200 font-bold">{currencySymbol}{p.basePrice}</span>
+                                  <span className={`font-bold ${isDark ? "text-zinc-200" : "text-zinc-800"}`}>{currencySymbol}{p.basePrice}</span>
                                 </div>
-                                <div className="p-2.5 rounded-xl bg-zinc-950/60 border border-zinc-800">
+                                <div className={`p-2.5 rounded-xl border ${isDark ? "bg-zinc-950/60 border-zinc-800" : "bg-zinc-50 border-zinc-200"}`}>
                                   <span className="text-[9px] uppercase text-zinc-400 block font-bold">Customer Retail Price</span>
-                                  <span className="text-amber-400 font-bold">{currencySymbol}{p.price}</span>
-                                  <span className="text-[9px] text-emerald-400 block">+{marginPct}% margin</span>
+                                  <span className="text-amber-500 font-bold">{currencySymbol}{p.price}</span>
+                                  <span className="text-[9px] text-emerald-500 block">+{marginPct}% margin</span>
                                 </div>
                               </div>
                             </div>
@@ -1472,7 +1944,7 @@ Please confirm that you have this size and color ready for handover. Thank you!`
                       })()}
 
                       {/* Card Action Footer */}
-                      <div className="p-5 pt-0 flex items-center justify-between gap-2 border-t border-zinc-800/60 mt-3 pt-3">
+                      <div className={`p-5 pt-0 flex items-center justify-between gap-2 border-t mt-3 pt-3 ${isDark ? "border-zinc-800/60" : "border-zinc-200"}`}>
                         {/* 1-Click Source from Brand Trigger */}
                         <button
                           onClick={() => handleOpenSourcingModal(p)}
@@ -1485,18 +1957,47 @@ Please confirm that you have this size and color ready for handover. Thank you!`
                         <div className="flex items-center gap-1">
                           <button
                             onClick={() => handleOpenAddCatalogue(p)}
-                            className="p-2 rounded-xl text-zinc-400 hover:text-white hover:bg-zinc-800 transition-colors cursor-pointer"
+                            className={`p-2 rounded-xl transition-colors cursor-pointer ${
+                              isDark
+                                ? "text-zinc-400 hover:text-white hover:bg-zinc-800"
+                                : "text-zinc-500 hover:text-zinc-900 hover:bg-zinc-100"
+                            }`}
                             title="Edit Catalogue Entry & Brand Details"
                           >
                             <Edit2 className="w-4 h-4" />
                           </button>
-                          <button
-                            onClick={() => handleDeleteProduct(p.id)}
-                            className="p-2 rounded-xl text-zinc-400 hover:text-red-400 hover:bg-zinc-800 transition-colors cursor-pointer"
-                            title="Delete Article"
-                          >
-                            <Trash2 className="w-4 h-4" />
-                          </button>
+                          {deletingConfirmId === p.id ? (
+                            <div className="flex items-center gap-1">
+                              <button
+                                type="button"
+                                disabled={deletingProductId === p.id}
+                                onClick={() => void handleDeleteProduct(p)}
+                                className="px-2 py-1 rounded-lg text-[10px] font-mono font-bold bg-rose-600 hover:bg-rose-500 text-white cursor-pointer disabled:opacity-50"
+                              >
+                                {deletingProductId === p.id ? "..." : "Confirm"}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setDeletingConfirmId(null)}
+                                className="px-1.5 py-1 rounded-lg text-[10px] font-mono text-zinc-400 hover:text-white cursor-pointer"
+                              >
+                                Cancel
+                              </button>
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => setDeletingConfirmId(p.id)}
+                              className={`p-2 rounded-xl transition-colors cursor-pointer ${
+                                isDark
+                                  ? "text-zinc-400 hover:text-red-400 hover:bg-zinc-800"
+                                  : "text-zinc-500 hover:text-red-600 hover:bg-zinc-100"
+                              }`}
+                              title="Delete Article"
+                            >
+                              <Trash2 className="w-4 h-4" />
+                            </button>
+                          )}
                         </div>
                       </div>
                     </div>
@@ -3359,6 +3860,44 @@ Please confirm that you have this size and color ready for handover. Thank you!`
                   </div>
                 </div>
 
+                {/* Inventory Quantity (Set on Create; Preserved on Detail Edit) */}
+                {!editingProduct ? (
+                  <div className="pt-2 border-t border-zinc-800/80">
+                    <label className="block uppercase text-zinc-400 font-bold mb-1">
+                      Initial Stock Quantity *
+                    </label>
+                    <input
+                      id="modal-article-stock-input"
+                      type="number"
+                      min={0}
+                      step={1}
+                      required
+                      value={formArtStockCount}
+                      onChange={(e) => setFormArtStockCount(e.target.value)}
+                      placeholder="e.g. 25"
+                      className="w-full sm:w-48 px-3 py-2 bg-zinc-950 border border-zinc-800 rounded-xl text-white outline-none focus:border-amber-400 font-bold text-sm"
+                    />
+                    <span className="text-[10px] text-zinc-400 mt-1 block">
+                      Enter a non-negative whole number. Setting 0 creates the article as Out of Stock.
+                    </span>
+                  </div>
+                ) : (
+                  <div className="pt-2 border-t border-zinc-800/80 flex items-center justify-between gap-3 p-3 rounded-xl bg-zinc-900/70 border border-zinc-800">
+                    <div>
+                      <span className="text-[10px] uppercase text-zinc-400 font-bold block">
+                        Current Stock Preserved
+                      </span>
+                      <span className="text-xs text-zinc-200 font-bold">
+                        {editingProduct.stockCount} unit{editingProduct.stockCount === 1 ? "" : "s"} &bull;{" "}
+                        {editingProduct.isAvailable && editingProduct.stockCount > 0 ? "Available" : "Out of Stock"}
+                      </span>
+                    </div>
+                    <span className="text-[10px] text-zinc-400 text-right max-w-[220px]">
+                      Editing product details preserves inventory. Use the product card stock controls to restock or mark out of stock.
+                    </span>
+                  </div>
+                )}
+
                 {/* Hero Slideshow Showcase Toggle */}
                 <div className="pt-2">
                   <label className="flex items-start gap-3 p-3.5 rounded-2xl bg-zinc-950/80 border border-zinc-800 hover:border-amber-400/50 transition-colors cursor-pointer">
@@ -3382,19 +3921,34 @@ Please confirm that you have this size and color ready for handover. Thank you!`
               </div>
             </div>
 
+            {catalogueFormError && (
+              <div
+                role="alert"
+                className="p-3 rounded-xl bg-rose-500/15 border border-rose-500/40 text-rose-300 text-xs font-mono"
+              >
+                {catalogueFormError}
+              </div>
+            )}
+
             <div className="pt-3 flex justify-end gap-3 border-t border-zinc-800">
               <button
                 type="button"
+                disabled={isSavingCatalogue}
                 onClick={() => setIsCatalogueModalOpen(false)}
-                className="px-4 py-2 rounded-xl text-xs font-bold text-zinc-400 hover:text-white cursor-pointer"
+                className="px-4 py-2 rounded-xl text-xs font-bold text-zinc-400 hover:text-white cursor-pointer disabled:opacity-50"
               >
                 Cancel
               </button>
               <button
                 type="submit"
-                className="px-6 py-2.5 rounded-xl text-xs font-bold bg-amber-400 hover:bg-amber-300 text-zinc-950 font-display transition-all cursor-pointer shadow-md active:scale-95"
+                disabled={isSavingCatalogue}
+                className="px-6 py-2.5 rounded-xl text-xs font-bold bg-amber-400 hover:bg-amber-300 text-zinc-950 font-display transition-all cursor-pointer shadow-md active:scale-95 disabled:opacity-50"
               >
-                {editingProduct ? "Save Changes" : "Publish to Storefront"}
+                {isSavingCatalogue
+                  ? "Saving..."
+                  : editingProduct
+                  ? "Save Changes"
+                  : "Publish to Storefront"}
               </button>
             </div>
           </form>

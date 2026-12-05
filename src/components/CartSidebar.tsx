@@ -390,6 +390,38 @@ export default function CartSidebar({
     }
   };
 
+  const getCartInventoryIssues = React.useCallback((): string[] => {
+    const qtyByProduct = new Map<
+      string,
+      { name: string; requested: number; available: number; isAvailable: boolean }
+    >();
+    for (const item of cart) {
+      const existing = qtyByProduct.get(item.product.id);
+      qtyByProduct.set(item.product.id, {
+        name: item.product.name,
+        requested: (existing?.requested || 0) + item.quantity,
+        available: item.product.stockCount,
+        isAvailable: item.product.isAvailable,
+      });
+    }
+    const issues: string[] = [];
+    for (const info of qtyByProduct.values()) {
+      if (!info.isAvailable || info.available <= 0) {
+        issues.push(`"${info.name}" is Out of Stock. Remove it from your cart to continue.`);
+      } else if (info.requested > info.available) {
+        issues.push(
+          `Only ${info.available} unit(s) of "${info.name}" are available (requested ${info.requested}).`
+        );
+      }
+    }
+    return issues;
+  }, [cart]);
+
+  const cartInventoryIssues = React.useMemo(
+    () => getCartInventoryIssues(),
+    [getCartInventoryIssues]
+  );
+
   // STEP 1 -> STEP 2: Buy Now click validates & records all customer details first
   const handleBuyNowClick = (e: React.FormEvent) => {
     e.preventDefault();
@@ -401,27 +433,10 @@ export default function CartSidebar({
       return;
     }
 
-    const qtyByProduct = new Map<string, { name: string; requested: number; available: number; isAvailable: boolean }>();
-    for (const item of cart) {
-      const existing = qtyByProduct.get(item.product.id);
-      qtyByProduct.set(item.product.id, {
-        name: item.product.name,
-        requested: (existing?.requested || 0) + item.quantity,
-        available: item.product.stockCount,
-        isAvailable: item.product.isAvailable,
-      });
-    }
-    for (const info of qtyByProduct.values()) {
-      if (!info.isAvailable || info.available <= 0) {
-        setCheckoutError(`"${info.name}" is currently out of stock. Please remove it to proceed.`);
-        return;
-      }
-      if (info.requested > info.available) {
-        setCheckoutError(
-          `Only ${info.available} unit(s) of "${info.name}" are available. Please reduce your quantity.`
-        );
-        return;
-      }
+    const stockIssues = getCartInventoryIssues();
+    if (stockIssues.length > 0) {
+      setCheckoutError(stockIssues[0]);
+      return;
     }
 
     const phoneDigits = customerPhone.replace(/[^0-9]/g, "");
@@ -949,6 +964,12 @@ export default function CartSidebar({
     e.preventDefault();
     if (isPaying) return;
     setPaymentError(null);
+
+    const stockIssues = getCartInventoryIssues();
+    if (stockIssues.length > 0) {
+      setPaymentError(stockIssues[0]);
+      return;
+    }
 
     const year = new Date().getFullYear();
     const defaultBillNumber = `BILL-TD-${year}-${Math.floor(100000 + Math.random() * 900000)}`;
@@ -3028,11 +3049,24 @@ export default function CartSidebar({
                   Selected Articles ({cart.reduce((s, i) => s + i.quantity, 0)})
                 </h3>
                 <div className="space-y-3 max-h-[220px] overflow-y-auto pr-1">
-                  {cart.map((item) => (
+                  {cart.map((item) => {
+                    const isItemOutOfStock = !item.product.isAvailable || item.product.stockCount <= 0;
+                    const totalQtyForProduct = cart
+                      .filter((ci) => ci.product.id === item.product.id)
+                      .reduce((sum, ci) => sum + ci.quantity, 0);
+                    const exceedsStock = !isItemOutOfStock && totalQtyForProduct > item.product.stockCount;
+
+                    return (
                     <div
                       key={item.id}
                       className={`flex items-center gap-3 p-3 rounded-2xl border ${
-                        isDark ? "bg-zinc-950 border-zinc-800" : "bg-zinc-50 border-zinc-200/60"
+                        isItemOutOfStock || exceedsStock
+                          ? isDark
+                            ? "bg-rose-950/25 border-rose-500/40"
+                            : "bg-rose-50 border-rose-300"
+                          : isDark
+                          ? "bg-zinc-950 border-zinc-800"
+                          : "bg-zinc-50 border-zinc-200/60"
                       }`}
                       id={`cart-item-${item.id}`}
                     >
@@ -3056,7 +3090,7 @@ export default function CartSidebar({
                         >
                           {item.product.name}
                         </h4>
-                        <div className="flex items-center gap-2 mt-1">
+                        <div className="flex items-center gap-2 mt-1 flex-wrap">
                           <span
                             className={`text-[10px] px-1.5 py-0.5 rounded-md font-mono font-bold ${
                               isDark ? "bg-zinc-800 text-zinc-300" : "bg-zinc-200 text-zinc-700"
@@ -3075,6 +3109,16 @@ export default function CartSidebar({
                             />
                             {item.selectedColor.name}
                           </span>
+                          {isItemOutOfStock && (
+                            <span className="text-[10px] px-1.5 py-0.5 rounded-md font-mono font-bold bg-rose-600 text-white">
+                              Out of Stock
+                            </span>
+                          )}
+                          {exceedsStock && (
+                            <span className="text-[10px] px-1.5 py-0.5 rounded-md font-mono font-bold bg-amber-500 text-zinc-950">
+                              Only {item.product.stockCount} left
+                            </span>
+                          )}
                         </div>
                       </div>
 
@@ -3108,17 +3152,13 @@ export default function CartSidebar({
                             type="button"
                             onClick={() => onUpdateQuantity(item.id, 1)}
                             disabled={
-                              !item.product.isAvailable ||
-                              cart
-                                .filter((ci) => ci.product.id === item.product.id)
-                                .reduce((sum, ci) => sum + ci.quantity, 0) >=
-                                item.product.stockCount
+                              isItemOutOfStock ||
+                              totalQtyForProduct >= item.product.stockCount
                             }
                             title={
-                              cart
-                                .filter((ci) => ci.product.id === item.product.id)
-                                .reduce((sum, ci) => sum + ci.quantity, 0) >=
-                              item.product.stockCount
+                              isItemOutOfStock
+                                ? "Product is out of stock"
+                                : totalQtyForProduct >= item.product.stockCount
                                 ? `Max stock (${item.product.stockCount}) reached`
                                 : "Increase quantity"
                             }
@@ -3138,8 +3178,17 @@ export default function CartSidebar({
                         <Trash2 className="w-4 h-4" />
                       </button>
                     </div>
-                  ))}
+                  );
+                  })}
                 </div>
+                {cartInventoryIssues.length > 0 && (
+                  <div
+                    role="alert"
+                    className="p-3 rounded-xl bg-rose-500/15 border border-rose-500/40 text-rose-400 text-xs font-mono"
+                  >
+                    {cartInventoryIssues[0]}
+                  </div>
+                )}
               </div>
 
               {/* Customer Details Form */}
@@ -3415,11 +3464,12 @@ export default function CartSidebar({
 
             <button
               type="button"
+              disabled={cartInventoryIssues.length > 0}
               onClick={() => {
                 const btn = document.getElementById("hidden-submit-btn");
                 if (btn) btn.click();
               }}
-              className={`w-full py-4 font-display font-black text-sm rounded-2xl flex items-center justify-center gap-2 shadow-md transition-all active:scale-98 cursor-pointer ${
+              className={`w-full py-4 font-display font-black text-sm rounded-2xl flex items-center justify-center gap-2 shadow-md transition-all active:scale-98 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
                 isDark
                   ? "bg-emerald-500 hover:bg-emerald-400 text-zinc-950"
                   : "bg-zinc-950 hover:bg-zinc-800 text-white"
@@ -3428,7 +3478,9 @@ export default function CartSidebar({
             >
               <ShoppingBag className="w-4 h-4 shrink-0" />
               <span>
-                {currentUser
+                {cartInventoryIssues.length > 0
+                  ? "Remove Out-of-Stock Item to Continue"
+                  : currentUser
                   ? "Buy Now • Choose Payment (COD / UPI / Cards)"
                   : "Buy Now as Guest • Choose Payment (COD / UPI / Cards)"}
               </span>

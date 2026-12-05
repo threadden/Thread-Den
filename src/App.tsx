@@ -61,6 +61,7 @@ import {
   subscribeProducts,
   saveProductDoc,
   deleteProductDoc,
+  updateProductStockDoc,
   saveUserProfile,
   saveOrderDoc,
   saveGuestOrderDoc,
@@ -235,9 +236,10 @@ export default function App() {
 
     // 1. Test PostgreSQL connection and seed initial catalog if empty
     testDbConnection()
-      .then((connected) => {
+      .then(async (connected) => {
         if (connected) {
-          seedProductsIfEmpty(DEFAULT_PRODUCTS).catch(console.error);
+          await seedProductsIfEmpty(DEFAULT_PRODUCTS).catch(console.error);
+          dbCatalogHydratedRef.current = true;
         }
       })
       .catch(console.error);
@@ -271,7 +273,8 @@ export default function App() {
 
     // 3. Poll/sync articles database (connected to Merchant Hub)
     const unsubProducts = subscribeProducts((dbProducts) => {
-      if (dbProducts && dbProducts.length > 0) {
+      if (Array.isArray(dbProducts) && (dbProducts.length > 0 || dbCatalogHydratedRef.current)) {
+        dbCatalogHydratedRef.current = true;
         setProducts(dbProducts);
       }
     });
@@ -631,30 +634,75 @@ export default function App() {
     safeWriteJson("tshirt_reseller_cart", cart);
   }, [cart]);
 
+  const dbCatalogHydratedRef = useRef<boolean>(false);
+
+  // Sync open ProductDetailModal with live stock/availability/deletions from PostgreSQL
   useEffect(() => {
-    if (!products || products.length === 0) return;
+    if (!selectedProduct) return;
+    const live = products.find((p) => p.id === selectedProduct.id);
+    if (!live) {
+      if (dbCatalogHydratedRef.current) {
+        setSelectedProduct(null);
+      }
+      return;
+    }
+    if (
+      live.stockCount !== selectedProduct.stockCount ||
+      live.isAvailable !== selectedProduct.isAvailable ||
+      live.price !== selectedProduct.price ||
+      live.name !== selectedProduct.name ||
+      live.description !== selectedProduct.description
+    ) {
+      setSelectedProduct(live);
+    }
+  }, [products, selectedProduct]);
+
+  useEffect(() => {
+    if (!products) return;
+    if (products.length === 0 && !dbCatalogHydratedRef.current) return;
     const byId = new Map<string, Product>(products.map((p) => [p.id, p]));
     setCart((prevCart) => {
       if (prevCart.length === 0) return prevCart;
       let changed = false;
-      const nextCart = prevCart.map((item) => {
+      const allocatedByProduct = new Map<string, number>();
+      const nextCart: CartItem[] = [];
+
+      for (const item of prevCart) {
         const liveProduct = byId.get(item.product.id);
-        if (!liveProduct) return item;
-        const clampedQty =
-          liveProduct.isAvailable && liveProduct.stockCount > 0
-            ? Math.min(item.quantity, liveProduct.stockCount)
-            : item.quantity;
+        if (!liveProduct) {
+          if (dbCatalogHydratedRef.current) {
+            changed = true;
+            continue;
+          }
+          nextCart.push(item);
+          continue;
+        }
+
+        let nextQty = item.quantity;
+        if (liveProduct.isAvailable && liveProduct.stockCount > 0) {
+          const alreadyUsed = allocatedByProduct.get(liveProduct.id) || 0;
+          const remaining = Math.max(0, liveProduct.stockCount - alreadyUsed);
+          if (remaining <= 0) {
+            changed = true;
+            continue;
+          }
+          nextQty = Math.min(item.quantity, remaining);
+          allocatedByProduct.set(liveProduct.id, alreadyUsed + nextQty);
+        }
+
         if (
           liveProduct.price !== item.product.price ||
           liveProduct.stockCount !== item.product.stockCount ||
           liveProduct.isAvailable !== item.product.isAvailable ||
-          clampedQty !== item.quantity
+          liveProduct.name !== item.product.name ||
+          nextQty !== item.quantity
         ) {
           changed = true;
-          return { ...item, product: liveProduct, quantity: clampedQty };
+          nextCart.push({ ...item, product: liveProduct, quantity: nextQty });
+        } else {
+          nextCart.push(item);
         }
-        return item;
-      });
+      }
       return changed ? nextCart : prevCart;
     });
   }, [products]);
@@ -755,20 +803,37 @@ export default function App() {
     setNotifications((prev) => prev.filter((n) => n.id !== id));
   };
 
-  const handleQuickRestock = (productId: string) => {
-    setProducts((prev) => {
-      return prev.map((p) => {
-        if (p.id === productId) {
-          const nextStock = p.stockCount + 50;
-          return {
-            ...p,
-            stockCount: nextStock,
-            isAvailable: nextStock > 0,
-          };
-        }
-        return p;
-      });
-    });
+  const handleQuickRestock = async (productId: string) => {
+    if (!isAdminAuthenticated && !hasAdminToken()) {
+      setIsAuthModalOpen(true);
+      return;
+    }
+    const target = products.find((p) => p.id === productId);
+    if (!target) return;
+    const nextStock = Math.max(0, target.stockCount) + 50;
+    try {
+      const saved = await updateProductStockDoc(productId, nextStock);
+      setProducts((prev) => prev.map((p) => (p.id === productId ? saved : p)));
+      setNotifications((prev) => [
+        {
+          id: `notif_${Date.now()}`,
+          title: "Stock Restocked in PostgreSQL",
+          body: `"${saved.name}" updated to ${saved.stockCount} units (Available).`,
+          timestamp: new Date().toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit" }),
+        },
+        ...prev,
+      ]);
+    } catch (err: any) {
+      setNotifications((prev) => [
+        {
+          id: `notif_${Date.now()}`,
+          title: "Restock Failed",
+          body: err?.message || "Could not persist restock to PostgreSQL.",
+          timestamp: new Date().toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit" }),
+        },
+        ...prev,
+      ]);
+    }
   };
 
   const handleViewProductStock = (productId: string) => {
@@ -779,7 +844,10 @@ export default function App() {
     setCurrentMode("merchant");
     // Scrolls smoothly to the inventory section inside merchant portal
     setTimeout(() => {
-      const el = document.getElementById("inventory-management-table") || document.getElementById("merchant-dashboard-view");
+      const el =
+        document.getElementById(`merchant-inventory-controls-${productId}`) ||
+        document.getElementById("inventory-management-table") ||
+        document.getElementById("merchant-dashboard-view");
       if (el) el.scrollIntoView({ behavior: "smooth" });
     }, 100);
   };
@@ -795,9 +863,7 @@ export default function App() {
   // Synchronize product prices if the merchant updates the wholesale target retail price
   const handleUpdateCalculator = (newCalc: ResellerCalculator) => {
     setCalculator(newCalc);
-    // Optionally update default pricing across standard products
     const updatedProducts = products.map((p) => {
-      // If it is one of our default products, update its pricing structure
       if (p.id.startsWith("prod_")) {
         return { ...p, price: newCalc.targetRetailPrice };
       }
@@ -813,24 +879,59 @@ export default function App() {
     localStorage.setItem("tshirt_reseller_whatsapp", newWhatsApp);
   };
 
-  // Synchronize article updates, additions and removals with PostgreSQL database
-  const handleUpdateProducts = async (updated: Product[]) => {
-    setProducts(updated);
+  const handleUpdateProductStock = async (
+    productId: string,
+    stockCount: number
+  ): Promise<Product> => {
+    const saved = await updateProductStockDoc(productId, stockCount);
+    setProducts((prev) => prev.map((p) => (p.id === saved.id ? saved : p)));
+    return saved;
+  };
 
+  const handleSaveCatalogueProduct = async (
+    product: Product,
+    isNew: boolean
+  ): Promise<Product> => {
+    const saved = await saveProductDoc(product);
+    setProducts((prev) =>
+      isNew
+        ? [saved, ...prev.filter((p) => p.id !== saved.id)]
+        : prev.map((p) => (p.id === saved.id ? saved : p))
+    );
+    return saved;
+  };
+
+  const handleDeleteCatalogueProduct = async (productId: string): Promise<void> => {
+    await deleteProductDoc(productId);
+    setProducts((prev) => prev.filter((p) => p.id !== productId));
+    setCart((prev) => prev.filter((item) => item.product.id !== productId));
+    setSelectedProduct((prev) => (prev?.id === productId ? null : prev));
+  };
+
+  // Synchronize fallback bulk article updates with PostgreSQL database
+  const handleUpdateProducts = async (updated: Product[]) => {
+    const prevSnapshot = products;
     try {
       const updatedIds = new Set(updated.map((p) => p.id));
-      // Delete any article removed in the Merchant Hub
-      for (const prevP of products) {
+      for (const prevP of prevSnapshot) {
         if (!updatedIds.has(prevP.id)) {
           await deleteProductDoc(prevP.id);
         }
       }
-      // Save/persist all updated and newly created articles in PostgreSQL
+      const savedList: Product[] = [];
       for (const p of updated) {
-        await saveProductDoc(p);
+        const existing = prevSnapshot.find((old) => old.id === p.id);
+        if (!existing || JSON.stringify(existing) !== JSON.stringify(p)) {
+          const saved = await saveProductDoc(p);
+          savedList.push(saved);
+        } else {
+          savedList.push(p);
+        }
       }
+      setProducts(savedList);
     } catch (err) {
       console.error("Error saving updated articles to PostgreSQL:", err);
+      setProducts(prevSnapshot);
     }
   };
 
@@ -1125,8 +1226,8 @@ export default function App() {
     });
   };
 
-  // Order Cancellation & Stock Restock Handler
-  const handleCancelOrder = (orderId: string) => {
+  // Order Cancellation & Stock Restock Handler (waits for PostgreSQL confirmation)
+  const handleCancelOrder = async (orderId: string) => {
     const targetOrder = orders.find((o) => o.id === orderId);
     if (!targetOrder) return;
 
@@ -1143,41 +1244,52 @@ export default function App() {
       return;
     }
 
-    const cancelledOrder: Order = { ...targetOrder, status: "cancelled" };
+    try {
+      const savedOrder = await updateOrderDoc(orderId, { status: "cancelled" });
+      if (!savedOrder) {
+        throw new Error("Order cancellation could not be confirmed.");
+      }
 
-    // 1. Update Order Status to 'cancelled' and restock atomically in PostgreSQL
-    setOrders((prevOrders) =>
-      prevOrders.map((o) => (o.id === orderId ? cancelledOrder : o))
-    );
-    updateOrderDoc(orderId, { status: "cancelled" }).catch(console.error);
+      setOrders((prevOrders) =>
+        prevOrders.map((o) => (o.id === orderId ? savedOrder : o))
+      );
 
-    // 2. Optimistically add items back to local product inventory stock
-    setProducts((prevProducts) => {
-      return prevProducts.map((p) => {
-        const cancelledItems = targetOrder.items.filter((item) => item.productId === p.id);
-        if (cancelledItems.length > 0) {
-          const returnedQty = cancelledItems.reduce((sum, item) => sum + item.quantity, 0);
-          const nextStock = p.stockCount + returnedQty;
-          return {
-            ...p,
-            stockCount: nextStock,
-            isAvailable: nextStock > 0,
-          };
-        }
-        return p;
+      setProducts((prevProducts) => {
+        return prevProducts.map((p) => {
+          const cancelledItems = targetOrder.items.filter((item) => item.productId === p.id);
+          if (cancelledItems.length > 0) {
+            const returnedQty = cancelledItems.reduce((sum, item) => sum + item.quantity, 0);
+            const nextStock = p.stockCount + returnedQty;
+            return {
+              ...p,
+              stockCount: nextStock,
+              isAvailable: nextStock > 0,
+            };
+          }
+          return p;
+        });
       });
-    });
 
-    // 3. Dispatch Push Notification
-    setNotifications((prev) => [
-      {
-        id: `notif-${Date.now()}`,
-        title: "Order Cancelled & Restocked",
-        body: `Order ${orderId} was cancelled. Inventory items were added back to stock count.`,
-        timestamp: new Date().toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit" }),
-      },
-      ...prev,
-    ]);
+      setNotifications((prev) => [
+        {
+          id: `notif-${Date.now()}`,
+          title: "Order Cancelled & Restocked",
+          body: `Order ${orderId} was cancelled in PostgreSQL. Inventory items were restored to stock.`,
+          timestamp: new Date().toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit" }),
+        },
+        ...prev,
+      ]);
+    } catch (err: any) {
+      setNotifications((prev) => [
+        {
+          id: `notif-${Date.now()}`,
+          title: "Cancellation Failed",
+          body: err?.message || `Could not cancel order ${orderId} in PostgreSQL.`,
+          timestamp: new Date().toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit" }),
+        },
+        ...prev,
+      ]);
+    }
   };
 
   // --- 3. FILTER LOGIC & COLLECTION SEPARATION FOR CUSTOMERS ---
@@ -1656,6 +1768,9 @@ export default function App() {
                 brandName={brandName}
                 merchantWhatsApp={merchantWhatsApp}
                 onUpdateProducts={handleUpdateProducts}
+                onUpdateProductStock={handleUpdateProductStock}
+                onSaveCatalogueProduct={handleSaveCatalogueProduct}
+                onDeleteCatalogueProduct={handleDeleteCatalogueProduct}
                 onUpdateOrders={handleUpdateOrders}
                 onUpdateOrderDispatch={handleUpdateOrderDispatch}
                 onUpdateCalculator={handleUpdateCalculator}

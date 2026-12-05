@@ -863,14 +863,63 @@ export function registerDbRoutes(app: express.Express) {
     }
   });
 
+  function parseNonNegativeStockInt(raw: unknown): { ok: true; value: number } | { ok: false; error: string } {
+    if (raw === undefined || raw === null || raw === "") {
+      return { ok: false, error: "Stock quantity is required and must be a non-negative integer." };
+    }
+    const num = typeof raw === "number" ? raw : Number(String(raw).trim());
+    if (!Number.isFinite(num) || !Number.isInteger(num) || num < 0) {
+      return { ok: false, error: "Stock quantity cannot be negative and must be a whole number." };
+    }
+    return { ok: true, value: num };
+  }
+
   app.put("/api/db/products/:id", requireAdmin, async (req, res) => {
     const p = req.body || {};
-    const productId = String(req.params.id || p.id || "");
-    if (!productId || !p.name) {
+    const productId = String(req.params.id || p.id || "").trim();
+    if (!productId || !String(p.name || "").trim()) {
       return res.status(400).json({ error: "Product ID and name are required." });
     }
+    const basePrice = Number(p.basePrice ?? 0);
+    const price = Number(p.price ?? 0);
+    if (!Number.isFinite(basePrice) || basePrice < 0 || !Number.isFinite(price) || price < 0) {
+      return res.status(400).json({ error: "Wholesale and retail prices must be valid non-negative numbers." });
+    }
+
+    const syncStock = Boolean(p.syncStock);
+    const hasStockField = p.stockCount !== undefined && p.stockCount !== null && p.stockCount !== "";
+    let validatedInsertStock = 0;
+    if (hasStockField) {
+      const parsed = parseNonNegativeStockInt(p.stockCount);
+      if (!parsed.ok) {
+        return res.status(400).json({ error: (parsed as { ok: false; error: string }).error });
+      }
+      validatedInsertStock = parsed.value;
+    } else if (syncStock) {
+      return res.status(400).json({ error: "Stock quantity is required when updating stock." });
+    }
+
+    const parsedInitialStock =
+      p.initialStock !== undefined && p.initialStock !== null && p.initialStock !== ""
+        ? parseNonNegativeStockInt(p.initialStock)
+        : null;
+    if (parsedInitialStock && !parsedInitialStock.ok) {
+      return res.status(400).json({ error: (parsedInitialStock as { ok: false; error: string }).error });
+    }
+
     try {
       const pool = await ensurePgSchema();
+      const existingRes = await pool.query(
+        "SELECT id, stock_count, is_available FROM products WHERE id = $1 LIMIT 1",
+        [productId]
+      );
+      if (existingRes.rows.length === 0 && !hasStockField) {
+        return res.status(400).json({
+          error: "Initial stock quantity is required when creating a new product.",
+        });
+      }
+
+      const effectiveInsertAvailable = validatedInsertStock > 0;
       const result = await pool.query(
         `INSERT INTO products (
           id, name, description, base_price, price, collection, category,
@@ -897,8 +946,8 @@ export function registerDbRoutes(app: express.Express) {
           colors = EXCLUDED.colors,
           color_images = EXCLUDED.color_images,
           sizes = EXCLUDED.sizes,
-          is_available = EXCLUDED.is_available,
-          stock_count = EXCLUDED.stock_count,
+          is_available = CASE WHEN $27::boolean THEN EXCLUDED.is_available ELSE products.is_available END,
+          stock_count = CASE WHEN $27::boolean THEN EXCLUDED.stock_count ELSE products.stock_count END,
           brand_id = EXCLUDED.brand_id,
           brand_name = EXCLUDED.brand_name,
           brand_shop_name = EXCLUDED.brand_shop_name,
@@ -908,17 +957,17 @@ export function registerDbRoutes(app: express.Express) {
           brand_location = EXCLUDED.brand_location,
           brand_email = EXCLUDED.brand_email,
           sku = EXCLUDED.sku,
-          initial_stock = EXCLUDED.initial_stock,
+          initial_stock = COALESCE(products.initial_stock, EXCLUDED.initial_stock),
           sourcing_lead_time = EXCLUDED.sourcing_lead_time,
           is_featured = EXCLUDED.is_featured,
           updated_at = NOW()
         RETURNING *`,
         [
           productId,
-          String(p.name),
+          String(p.name).trim(),
           String(p.description || ""),
-          Number(p.basePrice ?? 0),
-          Number(p.price ?? 0),
+          basePrice,
+          price,
           p.collection === "women" ? "women" : "men",
           String(p.category || "Oversized Tshirts (Men)"),
           JSON.stringify(Array.isArray(p.images) ? p.images : []),
@@ -926,8 +975,8 @@ export function registerDbRoutes(app: express.Express) {
           JSON.stringify(Array.isArray(p.colors) ? p.colors : []),
           p.colorImages ? JSON.stringify(p.colorImages) : null,
           JSON.stringify(Array.isArray(p.sizes) ? p.sizes : []),
-          p.isAvailable !== false && Number(p.stockCount ?? 0) > 0,
-          Math.max(0, Number(p.stockCount ?? 0)),
+          effectiveInsertAvailable,
+          validatedInsertStock,
           p.brandId || null,
           p.brandName || null,
           p.brandShopName || null,
@@ -937,9 +986,12 @@ export function registerDbRoutes(app: express.Express) {
           p.brandLocation || null,
           p.brandEmail || null,
           p.sku || null,
-          p.initialStock != null ? Number(p.initialStock) : null,
+          parsedInitialStock && parsedInitialStock.ok
+            ? parsedInitialStock.value
+            : validatedInsertStock,
           p.sourcingLeadTime || null,
           Boolean(p.isFeatured),
+          syncStock,
         ]
       );
       return res.json({ product: mapProductRow(result.rows[0]) });
@@ -949,8 +1001,16 @@ export function registerDbRoutes(app: express.Express) {
   });
 
   app.patch("/api/db/products/:id/stock", requireAdmin, async (req, res) => {
-    const productId = String(req.params.id || "");
-    const stockCount = Math.max(0, Math.floor(Number(req.body?.stockCount ?? 0)));
+    const productId = String(req.params.id || "").trim();
+    if (!productId) {
+      return res.status(400).json({ error: "Product ID is required." });
+    }
+    const parsedStock = parseNonNegativeStockInt(req.body?.stockCount);
+    if (!parsedStock.ok) {
+      return res.status(400).json({ error: (parsedStock as { ok: false; error: string }).error });
+    }
+    const stockCount = parsedStock.value;
+    const isAvailable = stockCount > 0;
     try {
       const pool = await ensurePgSchema();
       const result = await pool.query(
@@ -958,7 +1018,7 @@ export function registerDbRoutes(app: express.Express) {
          SET stock_count = $1, is_available = $2, updated_at = NOW()
          WHERE id = $3
          RETURNING *`,
-        [stockCount, stockCount > 0, productId]
+        [stockCount, isAvailable, productId]
       );
       if (result.rows.length === 0) {
         return res.status(404).json({ error: "Product not found." });
@@ -970,11 +1030,20 @@ export function registerDbRoutes(app: express.Express) {
   });
 
   app.delete("/api/db/products/:id", requireAdmin, async (req, res) => {
-    const productId = String(req.params.id || "");
+    const productId = String(req.params.id || "").trim();
+    if (!productId) {
+      return res.status(400).json({ error: "Product ID is required." });
+    }
     try {
       const pool = await ensurePgSchema();
-      await pool.query("DELETE FROM products WHERE id = $1", [productId]);
-      return res.json({ deleted: true });
+      const result = await pool.query(
+        "DELETE FROM products WHERE id = $1 RETURNING id",
+        [productId]
+      );
+      if (result.rows.length === 0) {
+        return res.status(404).json({ error: "Product not found." });
+      }
+      return res.json({ deleted: true, id: productId });
     } catch (err) {
       return handleDbError(res, err, "Failed to delete product.");
     }
@@ -2573,16 +2642,26 @@ export function registerDbRoutes(app: express.Express) {
           );
           if (lockedOrder.stock_deducted === true) {
             const prevItems = Array.isArray(lockedOrder.items) ? lockedOrder.items : [];
+            const qtyByProductId = new Map<string, number>();
             for (const item of prevItems) {
+              const pid = String(item?.productId || "").trim();
               const qty = Math.max(0, Math.floor(Number(item?.quantity || 0)));
-              if (item?.productId && qty > 0) {
-                await client.query(
-                  `UPDATE products
-                   SET stock_count = stock_count + $1, is_available = TRUE, updated_at = NOW()
-                   WHERE id = $2`,
-                  [qty, String(item.productId)]
-                );
+              if (pid && qty > 0) {
+                qtyByProductId.set(pid, (qtyByProductId.get(pid) || 0) + qty);
               }
+            }
+            const sortedProductIds = Array.from(qtyByProductId.keys()).sort();
+            for (const pid of sortedProductIds) {
+              await client.query("SELECT id FROM products WHERE id = $1 FOR UPDATE", [pid]);
+            }
+            for (const pid of sortedProductIds) {
+              const qty = qtyByProductId.get(pid)!;
+              await client.query(
+                `UPDATE products
+                 SET stock_count = stock_count + $1, is_available = TRUE, updated_at = NOW()
+                 WHERE id = $2`,
+                [qty, pid]
+              );
             }
           }
           await client.query("COMMIT");
