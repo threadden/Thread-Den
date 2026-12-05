@@ -3,12 +3,19 @@ import crypto from "node:crypto";
 import {
   ADMIN_COOKIE,
   authorizeGuestOrderAccess,
+  consumeDistributedRateLimit,
   CUSTOMER_COOKIE,
   DatabaseNotConfiguredError,
   ensurePgSchema,
   generateGuestOrderToken,
+  generateGuestRecoveryOtp,
+  getTrustedClientIp,
   GUEST_ORDER_TOKEN_TTL_DAYS,
+  GUEST_RECOVERY_OTP_COOLDOWN_SECONDS,
+  GUEST_RECOVERY_OTP_MAX_ATTEMPTS,
+  GUEST_RECOVERY_OTP_TTL_MINUTES,
   hashGuestOrderToken,
+  hashGuestRecoveryOtp,
   hashPassword,
   isPostgresConfigured,
   isSessionSecretConfigured,
@@ -23,6 +30,7 @@ import {
   upsertGuestAccessCookie,
   verifyAuthToken,
   verifyGuestOrderTokenHash,
+  verifyGuestRecoveryOtpHash,
   verifyPassword,
   type AuthTokenPayload,
 } from "./pgDb";
@@ -41,6 +49,7 @@ import {
 import {
   mapDbOrderRowToDispatchPayload,
   recoverUncertainDeliveriesForOrder,
+  sendGuestRecoveryOtpEmail,
   type DeliveryChannel,
 } from "./notificationRoutes";
 import { generateAndStorePdfBill, getPublicBaseUrl } from "./pdfInvoice";
@@ -973,32 +982,89 @@ export function registerDbRoutes(app: express.Express) {
   // --------------------------------------------------------------------------
   // 6. ORDERS (Strict Transaction + Stock Validation + Idempotent Duplicate Guard)
   // --------------------------------------------------------------------------
-  const guestRecoveryAttempts = new Map<string, { count: number; resetAt: number }>();
+  const GENERIC_GUEST_RECOVERY_OTP_SENT_MESSAGE =
+    "If a matching guest order exists, a 6-digit verification code has been sent to the checkout email.";
+  const GENERIC_GUEST_RECOVERY_VERIFY_ERROR =
+    "Verification failed. Check your order details and verification code, or request a new code.";
 
-  function checkGuestRecoveryRateLimit(ip: string, lookupKey: string): boolean {
-    const now = Date.now();
-    if (guestRecoveryAttempts.size > 2000) {
-      for (const [k, entry] of guestRecoveryAttempts.entries()) {
-        if (entry.resetAt <= now) guestRecoveryAttempts.delete(k);
-      }
+  function digestRateLimitPart(value: string): string {
+    return crypto.createHash("sha256").update(value, "utf8").digest("hex").slice(0, 32);
+  }
+
+  async function enforceGuestOtpRequestLimits(
+    pool: Awaited<ReturnType<typeof ensurePgSchema>>,
+    clientIp: string,
+    lookupKey: string,
+    cleanEmail: string
+  ): Promise<{ allowed: boolean; retryAfterSeconds: number; message: string }> {
+    const windowSeconds = 15 * 60;
+    const ipLimit = await consumeDistributedRateLimit(pool, {
+      key: `otp_req_ip:${digestRateLimitPart(clientIp)}`,
+      maxAttempts: 10,
+      windowSeconds,
+    });
+    if (!ipLimit.allowed) {
+      return {
+        allowed: false,
+        retryAfterSeconds: ipLimit.retryAfterSeconds,
+        message: "Too many verification code requests. Please wait a few minutes and try again.",
+      };
     }
-    const windowMs = 15 * 60 * 1000;
-    const keys = [
-      { key: `ip:${ip}`, limit: 20 },
-      { key: `target:${ip}:${lookupKey}`, limit: 8 },
-    ];
-    for (const item of keys) {
-      const current = guestRecoveryAttempts.get(item.key);
-      if (!current || current.resetAt <= now) {
-        guestRecoveryAttempts.set(item.key, { count: 1, resetAt: now + windowMs });
-      } else {
-        current.count += 1;
-        if (current.count > item.limit) {
-          return false;
-        }
-      }
+
+    const targetLimit = await consumeDistributedRateLimit(pool, {
+      key: `otp_req_target:${digestRateLimitPart(`${clientIp}|${lookupKey}`)}`,
+      maxAttempts: 5,
+      windowSeconds,
+    });
+    if (!targetLimit.allowed) {
+      return {
+        allowed: false,
+        retryAfterSeconds: targetLimit.retryAfterSeconds,
+        message: "Too many verification code requests for this order. Please wait and try again.",
+      };
     }
-    return true;
+
+    const cooldown = await consumeDistributedRateLimit(pool, {
+      key: `otp_req_cooldown:${digestRateLimitPart(`${lookupKey}|${cleanEmail}`)}`,
+      maxAttempts: 1,
+      windowSeconds: GUEST_RECOVERY_OTP_COOLDOWN_SECONDS,
+    });
+    if (!cooldown.allowed) {
+      return {
+        allowed: false,
+        retryAfterSeconds: cooldown.retryAfterSeconds,
+        message: `Please wait ${cooldown.retryAfterSeconds}s before requesting another verification code.`,
+      };
+    }
+
+    return { allowed: true, retryAfterSeconds: 0, message: "" };
+  }
+
+  async function enforceGuestOtpVerifyLimits(
+    pool: Awaited<ReturnType<typeof ensurePgSchema>>,
+    clientIp: string,
+    lookupKey: string
+  ): Promise<{ allowed: boolean; retryAfterSeconds: number }> {
+    const windowSeconds = 15 * 60;
+    const ipLimit = await consumeDistributedRateLimit(pool, {
+      key: `otp_verify_ip:${digestRateLimitPart(clientIp)}`,
+      maxAttempts: 20,
+      windowSeconds,
+    });
+    if (!ipLimit.allowed) {
+      return { allowed: false, retryAfterSeconds: ipLimit.retryAfterSeconds };
+    }
+
+    const targetLimit = await consumeDistributedRateLimit(pool, {
+      key: `otp_verify_target:${digestRateLimitPart(`${clientIp}|${lookupKey}`)}`,
+      maxAttempts: 8,
+      windowSeconds,
+    });
+    if (!targetLimit.allowed) {
+      return { allowed: false, retryAfterSeconds: targetLimit.retryAfterSeconds };
+    }
+
+    return { allowed: true, retryAfterSeconds: 0 };
   }
 
   app.post("/api/db/guest-orders", async (req, res) => {
@@ -1475,7 +1541,6 @@ export function registerDbRoutes(app: express.Express) {
 
         return res.status(201).json({
           order: mapOrderRow(inserted.rows[0]),
-          ...(mintedGuestOrderToken ? { guestOrderToken: mintedGuestOrderToken } : {}),
         });
       } catch (txErr) {
         await client.query("ROLLBACK").catch(() => {});
@@ -1562,7 +1627,7 @@ export function registerDbRoutes(app: express.Express) {
     }
   });
 
-  app.post("/api/db/guest-orders/recover", async (req, res) => {
+  app.post("/api/db/guest-orders/recover/request-otp", async (req, res) => {
     if (!isPostgresConfigured()) {
       return res.status(503).json({
         configured: false,
@@ -1582,6 +1647,196 @@ export function registerDbRoutes(app: express.Express) {
 
     if (!orderId && !idempotencyKey) {
       return res.status(400).json({
+        error: "An Order ID or checkout reference is required.",
+      });
+    }
+    if (!cleanEmail || !cleanEmail.includes("@") || cleanPhoneKey.length < 7) {
+      return res.status(400).json({
+        error: "Both a valid email address and phone number are required.",
+      });
+    }
+
+    const uniformSuccessPayload = {
+      otpRequested: true,
+      expiresInSeconds: GUEST_RECOVERY_OTP_TTL_MINUTES * 60,
+      cooldownSeconds: GUEST_RECOVERY_OTP_COOLDOWN_SECONDS,
+      message: GENERIC_GUEST_RECOVERY_OTP_SENT_MESSAGE,
+    };
+
+    try {
+      const pool = await ensurePgSchema();
+      const clientIp = getTrustedClientIp(req);
+      const lookupKey = orderId || idempotencyKey;
+      const limitCheck = await enforceGuestOtpRequestLimits(
+        pool,
+        clientIp,
+        lookupKey,
+        cleanEmail
+      );
+      if (!limitCheck.allowed) {
+        res.setHeader("Retry-After", String(limitCheck.retryAfterSeconds));
+        return res.status(429).json({
+          error: limitCheck.message,
+          retryAfterSeconds: limitCheck.retryAfterSeconds,
+        });
+      }
+
+      const client = await pool.connect();
+      let emailToDeliver: string | null = null;
+      let resolvedOrderId = "";
+      let generatedOtp = "";
+
+      try {
+        await client.query("BEGIN");
+
+        const resOrder = orderId
+          ? await client.query(
+              `SELECT o.*,
+                      t.id AS guest_token_id,
+                      t.expires_at AS guest_token_expires_at,
+                      t.revoked_at AS guest_token_revoked_at
+               FROM orders o
+               LEFT JOIN guest_order_tokens t ON t.order_id = o.id
+               WHERE o.id = $1
+               LIMIT 1
+               FOR UPDATE OF o`,
+              [orderId]
+            )
+          : await client.query(
+              `SELECT o.*,
+                      t.id AS guest_token_id,
+                      t.expires_at AS guest_token_expires_at,
+                      t.revoked_at AS guest_token_revoked_at
+               FROM orders o
+               LEFT JOIN guest_order_tokens t ON t.order_id = o.id
+               WHERE o.idempotency_key = $1
+               LIMIT 1
+               FOR UPDATE OF o`,
+              [idempotencyKey]
+            );
+
+        if (resOrder.rows.length > 0) {
+          const row = resOrder.rows[0];
+          const isGuestOrder = !row.user_id && Boolean(row.is_guest);
+          const idempotencyMatches =
+            !idempotencyKey || !orderId || !row.idempotency_key || row.idempotency_key === idempotencyKey;
+          const storedEmail = normalizeEmail(row.customer_email || "");
+          const storedPhoneKey = normalizePhoneKey(row.customer_phone || "");
+          const contactMatches =
+            Boolean(storedEmail) &&
+            storedEmail === cleanEmail &&
+            Boolean(storedPhoneKey) &&
+            storedPhoneKey === cleanPhoneKey;
+          const tokenActive =
+            Boolean(row.guest_token_id) &&
+            !row.guest_token_revoked_at &&
+            Boolean(row.guest_token_expires_at) &&
+            new Date(row.guest_token_expires_at).getTime() > Date.now();
+
+          if (isGuestOrder && idempotencyMatches && contactMatches && tokenActive) {
+            const existingOtpRes = await client.query(
+              `SELECT id, used_at, expires_at, last_sent_at
+               FROM guest_recovery_otps
+               WHERE order_id = $1
+               LIMIT 1
+               FOR UPDATE`,
+              [row.id]
+            );
+            const existingOtp = existingOtpRes.rows[0];
+            const cooldownCutoff = Date.now() - GUEST_RECOVERY_OTP_COOLDOWN_SECONDS * 1000;
+            const withinOrderCooldown =
+              existingOtp &&
+              !existingOtp.used_at &&
+              new Date(existingOtp.expires_at).getTime() > Date.now() &&
+              new Date(existingOtp.last_sent_at).getTime() > cooldownCutoff;
+
+            if (!withinOrderCooldown) {
+              generatedOtp = generateGuestRecoveryOtp();
+              const otpHash = hashGuestRecoveryOtp(String(row.id), generatedOtp);
+              const otpChallengeId = `OTP-${crypto.randomBytes(8).toString("hex").toUpperCase()}`;
+
+              await client.query(
+                `INSERT INTO guest_recovery_otps (
+                   id, order_id, otp_hash, expires_at, attempts, max_attempts, last_sent_at, used_at, created_ts
+                 )
+                 VALUES (
+                   $1, $2, $3,
+                   NOW() + ($4 * INTERVAL '1 minute'),
+                   0, $5, NOW(), NULL, NOW()
+                 )
+                 ON CONFLICT (order_id) DO UPDATE
+                   SET id = EXCLUDED.id,
+                       otp_hash = EXCLUDED.otp_hash,
+                       expires_at = EXCLUDED.expires_at,
+                       attempts = 0,
+                       max_attempts = EXCLUDED.max_attempts,
+                       last_sent_at = NOW(),
+                       used_at = NULL,
+                       created_ts = NOW()`,
+                [
+                  otpChallengeId,
+                  row.id,
+                  otpHash,
+                  GUEST_RECOVERY_OTP_TTL_MINUTES,
+                  GUEST_RECOVERY_OTP_MAX_ATTEMPTS,
+                ]
+              );
+              emailToDeliver = String(row.customer_email || cleanEmail);
+              resolvedOrderId = String(row.id);
+            }
+          }
+        }
+
+        await client.query("COMMIT");
+      } catch (txErr) {
+        await client.query("ROLLBACK").catch(() => {});
+        throw txErr;
+      } finally {
+        client.release();
+      }
+
+      if (emailToDeliver && generatedOtp && resolvedOrderId) {
+        const mailOutcome = await sendGuestRecoveryOtpEmail({
+          toEmail: emailToDeliver,
+          orderId: resolvedOrderId,
+          otp: generatedOtp,
+          expiresInMinutes: GUEST_RECOVERY_OTP_TTL_MINUTES,
+          brandName: "THREAD DEN",
+        });
+        if (!mailOutcome.delivered) {
+          console.warn(
+            `Guest recovery OTP email dispatch skipped/failed (${mailOutcome.provider}): ${mailOutcome.reason || "unavailable"}`
+          );
+        }
+      }
+
+      return res.json(uniformSuccessPayload);
+    } catch (err) {
+      return handleDbError(res, err, "Failed to initiate guest order verification.");
+    }
+  });
+
+  async function handleGuestOrderOtpRecovery(req: Request, res: Response) {
+    if (!isPostgresConfigured()) {
+      return res.status(503).json({
+        configured: false,
+        error: "PostgreSQL database is not configured yet.",
+      });
+    }
+    if (req.headers.origin && !passesCsrfCheck(req)) {
+      return res.status(403).json({ error: "Invalid request origin." });
+    }
+
+    const body = req.body || {};
+    const orderId = typeof body.orderId === "string" ? body.orderId.trim() : "";
+    const idempotencyKey =
+      typeof body.idempotencyKey === "string" ? body.idempotencyKey.trim() : "";
+    const cleanEmail = normalizeEmail(typeof body.email === "string" ? body.email : "");
+    const cleanPhoneKey = normalizePhoneKey(typeof body.phone === "string" ? body.phone : "");
+    const cleanOtp = typeof body.otp === "string" ? body.otp.trim() : "";
+
+    if (!orderId && !idempotencyKey) {
+      return res.status(400).json({
         error: "An Order ID or checkout reference is required to recover a guest order.",
       });
     }
@@ -1591,20 +1846,25 @@ export function registerDbRoutes(app: express.Express) {
           "Both the matching customer email address and phone number are required to recover a guest order.",
       });
     }
-
-    const clientIp =
-      String(req.headers["x-forwarded-for"] || req.ip || "unknown")
-        .split(",")[0]
-        .trim() || "unknown";
-    const lookupKey = orderId || idempotencyKey;
-    if (!checkGuestRecoveryRateLimit(clientIp, lookupKey)) {
-      return res.status(429).json({
-        error: "Too many guest order recovery attempts. Please wait a few minutes and try again.",
+    if (!cleanOtp) {
+      return res.status(400).json({
+        error: "A 6-digit email verification code (OTP) is required to recover a guest order.",
       });
     }
 
     try {
       const pool = await ensurePgSchema();
+      const clientIp = getTrustedClientIp(req);
+      const lookupKey = orderId || idempotencyKey;
+      const limitCheck = await enforceGuestOtpVerifyLimits(pool, clientIp, lookupKey);
+      if (!limitCheck.allowed) {
+        res.setHeader("Retry-After", String(limitCheck.retryAfterSeconds));
+        return res.status(429).json({
+          error: "Too many guest order verification attempts. Please wait a few minutes and try again.",
+          retryAfterSeconds: limitCheck.retryAfterSeconds,
+        });
+      }
+
       const client = await pool.connect();
       try {
         await client.query("BEGIN");
@@ -1639,53 +1899,95 @@ export function registerDbRoutes(app: express.Express) {
 
         if (resOrder.rows.length === 0) {
           await client.query("ROLLBACK");
-          return res.status(404).json({ error: "No matching guest order found." });
+          return res.status(403).json({ error: GENERIC_GUEST_RECOVERY_VERIFY_ERROR });
         }
 
         const row = resOrder.rows[0];
-        if (row.user_id || !row.is_guest) {
-          await client.query("ROLLBACK");
-          return res.status(403).json({
-            error: "This order belongs to a registered customer account. Please sign in to view it.",
-          });
-        }
-
-        if (idempotencyKey && orderId && row.idempotency_key && row.idempotency_key !== idempotencyKey) {
-          await client.query("ROLLBACK");
-          return res.status(403).json({
-            error: "Verification details do not match this guest order.",
-          });
-        }
-
+        const isGuestOrder = !row.user_id && Boolean(row.is_guest);
+        const idempotencyMatches =
+          !idempotencyKey || !orderId || !row.idempotency_key || row.idempotency_key === idempotencyKey;
         const storedEmail = normalizeEmail(row.customer_email || "");
         const storedPhoneKey = normalizePhoneKey(row.customer_phone || "");
-        if (!storedEmail || storedEmail !== cleanEmail || !storedPhoneKey || storedPhoneKey !== cleanPhoneKey) {
+        const contactMatches =
+          Boolean(storedEmail) &&
+          storedEmail === cleanEmail &&
+          Boolean(storedPhoneKey) &&
+          storedPhoneKey === cleanPhoneKey;
+        const tokenActive =
+          Boolean(row.guest_token_id) &&
+          !row.guest_token_revoked_at &&
+          Boolean(row.guest_token_expires_at) &&
+          new Date(row.guest_token_expires_at).getTime() > Date.now();
+
+        if (!isGuestOrder || !idempotencyMatches || !contactMatches || !tokenActive) {
           await client.query("ROLLBACK");
-          return res.status(403).json({
-            error: "Verification details do not match this guest order.",
-          });
+          return res.status(403).json({ error: GENERIC_GUEST_RECOVERY_VERIFY_ERROR });
         }
 
-        if (!row.guest_token_id) {
+        const otpRes = await client.query(
+          `SELECT * FROM guest_recovery_otps
+           WHERE order_id = $1
+           LIMIT 1
+           FOR UPDATE`,
+          [row.id]
+        );
+        if (otpRes.rows.length === 0) {
           await client.query("ROLLBACK");
-          return res.status(403).json({
-            error: "Guest order access token is not active for this order.",
-          });
-        }
-        if (row.guest_token_revoked_at) {
-          await client.query("ROLLBACK");
-          return res.status(403).json({
-            error: "Guest order access token has been revoked.",
-          });
-        }
-        if (!row.guest_token_expires_at || new Date(row.guest_token_expires_at).getTime() <= Date.now()) {
-          await client.query("ROLLBACK");
-          return res.status(403).json({
-            error: "Guest order access token has expired.",
-          });
+          return res.status(403).json({ error: GENERIC_GUEST_RECOVERY_VERIFY_ERROR });
         }
 
-        // Rotate the single per-order token hash atomically (preserving order_id UNIQUE and original expires_at)
+        const otpRow = otpRes.rows[0];
+        const currentAttempts = Number(otpRow.attempts || 0);
+        const maxAttempts = Number(otpRow.max_attempts || GUEST_RECOVERY_OTP_MAX_ATTEMPTS);
+        const otpExpired =
+          !otpRow.expires_at || new Date(otpRow.expires_at).getTime() <= Date.now();
+        const otpAlreadyUsed = Boolean(otpRow.used_at);
+        const otpExhausted = currentAttempts >= maxAttempts;
+
+        if (otpExpired || otpAlreadyUsed || otpExhausted) {
+          await client.query("ROLLBACK");
+          return res.status(403).json({ error: GENERIC_GUEST_RECOVERY_VERIFY_ERROR });
+        }
+
+        const otpValid = verifyGuestRecoveryOtpHash(
+          String(row.id),
+          cleanOtp,
+          String(otpRow.otp_hash || "")
+        );
+
+        if (!otpValid) {
+          const nextAttempts = currentAttempts + 1;
+          const lockChallenge = nextAttempts >= maxAttempts;
+          await client.query(
+            `UPDATE guest_recovery_otps
+             SET attempts = $1,
+                 used_at = CASE WHEN $2::boolean THEN NOW() ELSE used_at END
+             WHERE id = $3`,
+            [nextAttempts, lockChallenge, otpRow.id]
+          );
+          await client.query("COMMIT");
+          return res.status(403).json({ error: GENERIC_GUEST_RECOVERY_VERIFY_ERROR });
+        }
+
+        // Single-use enforcement: atomically mark OTP used inside transaction before token rotation
+        const consumeOtpRes = await client.query(
+          `UPDATE guest_recovery_otps
+           SET used_at = NOW(),
+               attempts = attempts + 1
+           WHERE id = $1
+             AND order_id = $2
+             AND used_at IS NULL
+             AND expires_at > NOW()
+             AND attempts < max_attempts
+           RETURNING id`,
+          [otpRow.id, row.id]
+        );
+        if (consumeOtpRes.rows.length === 0) {
+          await client.query("ROLLBACK");
+          return res.status(403).json({ error: GENERIC_GUEST_RECOVERY_VERIFY_ERROR });
+        }
+
+        // Rotate the single per-order token hash ONLY after OTP verification succeeds
         const rotatedToken = generateGuestOrderToken();
         const rotatedHash = hashGuestOrderToken(rotatedToken);
         const rotRes = await client.query(
@@ -1701,9 +2003,7 @@ export function registerDbRoutes(app: express.Express) {
         );
         if (rotRes.rows.length === 0) {
           await client.query("ROLLBACK");
-          return res.status(403).json({
-            error: "Guest order access token is revoked or expired.",
-          });
+          return res.status(403).json({ error: GENERIC_GUEST_RECOVERY_VERIFY_ERROR });
         }
 
         if (row.razorpay_order_id) {
@@ -1738,7 +2038,10 @@ export function registerDbRoutes(app: express.Express) {
     } catch (err) {
       return handleDbError(res, err, "Failed to recover guest order.");
     }
-  });
+  }
+
+  app.post("/api/db/guest-orders/recover/verify-otp", handleGuestOrderOtpRecovery);
+  app.post("/api/db/guest-orders/recover", handleGuestOrderOtpRecovery);
 
   app.get("/api/db/guest-orders/:id", async (req, res) => {
     if (!isPostgresConfigured()) {

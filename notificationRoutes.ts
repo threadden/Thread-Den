@@ -1093,6 +1093,61 @@ async function sendEmailViaProvider(params: {
   };
 }
 
+export async function sendGuestRecoveryOtpEmail(params: {
+  toEmail: string;
+  orderId: string;
+  otp: string;
+  expiresInMinutes?: number;
+  brandName?: string;
+}): Promise<ProviderSendOutcome> {
+  const brandName = params.brandName || "THREAD DEN";
+  const expiresMinutes = params.expiresInMinutes ?? 5;
+  const safeOrderId = escapeHtml(params.orderId);
+  const safeBrand = escapeHtml(brandName);
+  const safeOtp = escapeHtml(params.otp);
+
+  const subject = `${brandName} Guest Order Verification Code (${params.otp})`;
+  const text = [
+    `Hello,`,
+    ``,
+    `Use the following 6-digit verification code to restore access to your ${brandName} guest order (${params.orderId}):`,
+    ``,
+    `${params.otp}`,
+    ``,
+    `This code expires in ${expiresMinutes} minutes and can only be used once.`,
+    `If you did not request this code, you can safely ignore this email.`,
+  ].join("\n");
+
+  const html = `
+    <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; max-width: 520px; margin: 0 auto; padding: 24px; color: #18181b; background: #ffffff; border: 1px solid #e4e4e7; border-radius: 12px;">
+      <p style="font-size: 12px; letter-spacing: 0.14em; text-transform: uppercase; color: #71717a; margin: 0 0 8px;">${safeBrand}</p>
+      <h2 style="margin: 0 0 12px; font-size: 20px; color: #09090b;">Guest Order Verification Code</h2>
+      <p style="font-size: 14px; line-height: 1.5; color: #3f3f46; margin: 0 0 20px;">
+        Enter this one-time code to verify your email address and restore access to guest order <strong>${safeOrderId}</strong>:
+      </p>
+      <div style="font-size: 28px; font-weight: 700; letter-spacing: 0.25em; text-align: center; padding: 16px 20px; background: #f4f4f5; border-radius: 10px; color: #09090b; margin: 0 0 20px;">
+        ${safeOtp}
+      </div>
+      <p style="font-size: 12px; line-height: 1.5; color: #71717a; margin: 0;">
+        This verification code expires in ${expiresMinutes} minutes and can only be used once. If you did not request guest order access, you can ignore this email.
+      </p>
+    </div>
+  `;
+
+  return sendEmailViaProvider({
+    to: params.toEmail,
+    subject,
+    text,
+    html,
+    brandName,
+    idempotencyKey: `guest_otp_${crypto
+      .createHash("sha256")
+      .update(`${params.orderId}:${params.otp}:${Math.floor(Date.now() / 5000)}`)
+      .digest("hex")
+      .slice(0, 32)}`,
+  });
+}
+
 async function sendWhatsAppViaProvider(params: {
   recipientPhone: string;
   messageText: string;

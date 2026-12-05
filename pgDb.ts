@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import net from "node:net";
 import type { Request, Response } from "express";
 import bcrypt from "bcryptjs";
 import { Pool, type PoolConfig } from "pg";
@@ -442,6 +443,32 @@ export async function ensurePgSchema(): Promise<Pool> {
 
         CREATE INDEX IF NOT EXISTS idx_guest_order_tokens_hash
           ON guest_order_tokens (token_hash) WHERE revoked_at IS NULL;
+
+        CREATE TABLE IF NOT EXISTS guest_recovery_otps (
+          id TEXT PRIMARY KEY,
+          order_id TEXT NOT NULL UNIQUE REFERENCES orders(id) ON DELETE CASCADE,
+          otp_hash TEXT NOT NULL,
+          expires_at TIMESTAMPTZ NOT NULL,
+          attempts INTEGER NOT NULL DEFAULT 0,
+          max_attempts INTEGER NOT NULL DEFAULT 5,
+          last_sent_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          used_at TIMESTAMPTZ,
+          created_ts TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_guest_recovery_otps_active
+          ON guest_recovery_otps (order_id, expires_at) WHERE used_at IS NULL;
+
+        CREATE TABLE IF NOT EXISTS rate_limits (
+          rate_key TEXT PRIMARY KEY,
+          attempts INTEGER NOT NULL DEFAULT 1,
+          window_start TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          expires_at TIMESTAMPTZ NOT NULL,
+          updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_rate_limits_expires_at
+          ON rate_limits (expires_at);
       `);
     })().catch((err) => {
       globalThis.__tdPgSchemaPromise = undefined;
@@ -932,4 +959,136 @@ export async function authorizeGuestOrderAccess(
 
   return { ok: true, orderRow: row };
 }
+
+// ============================================================================
+// Guest Order Recovery OTPs (6-Digit Cryptographic OTP, Keyed Hash, 5-Min TTL)
+// ============================================================================
+
+export const GUEST_RECOVERY_OTP_TTL_MINUTES = 5;
+export const GUEST_RECOVERY_OTP_MAX_ATTEMPTS = 5;
+export const GUEST_RECOVERY_OTP_COOLDOWN_SECONDS = 60;
+
+export function generateGuestRecoveryOtp(): string {
+  return crypto.randomInt(100000, 1000000).toString();
+}
+
+export function hashGuestRecoveryOtp(orderId: string, otp: string): string {
+  const secret = getSessionSecret();
+  const cleanOrderId = String(orderId || "").trim();
+  const cleanOtp = String(otp || "").trim();
+  return crypto
+    .createHmac("sha256", secret)
+    .update(`td_guest_recovery_otp_v1:${cleanOrderId}:${cleanOtp}`, "utf8")
+    .digest("hex");
+}
+
+export function verifyGuestRecoveryOtpHash(
+  orderId: string,
+  otp: string,
+  storedHash: string
+): boolean {
+  const cleanOtp = String(otp || "").trim();
+  const cleanExpected = String(storedHash || "").trim().toLowerCase();
+  if (!/^\d{6}$/.test(cleanOtp) || !cleanExpected) {
+    return false;
+  }
+  const computed = hashGuestRecoveryOtp(orderId, cleanOtp);
+  const a = Buffer.from(computed, "utf8");
+  const b = Buffer.from(cleanExpected, "utf8");
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
+// ============================================================================
+// Trusted Client IP Extraction & Distributed PostgreSQL Rate Limiter
+// ============================================================================
+
+function normalizeIpCandidate(raw?: string | null): string {
+  if (!raw || typeof raw !== "string") return "";
+  let cleaned = raw.trim();
+  if (!cleaned) return "";
+  if (cleaned.startsWith("[") && cleaned.includes("]")) {
+    cleaned = cleaned.slice(1, cleaned.indexOf("]"));
+  }
+  if (cleaned.startsWith("::ffff:")) {
+    cleaned = cleaned.slice("::ffff:".length);
+  }
+  const zoneIdx = cleaned.indexOf("%");
+  if (zoneIdx > 0) {
+    cleaned = cleaned.slice(0, zoneIdx);
+  }
+  return net.isIP(cleaned) ? cleaned : "";
+}
+
+/**
+ * Derives the client IP solely through Express's configured `trust proxy`
+ * resolution (`req.ip`) and socket peer fallback, ignoring client-prepended
+ * leftmost X-Forwarded-For values that can be spoofed.
+ */
+export function getTrustedClientIp(req: Request): string {
+  const fromExpress = normalizeIpCandidate(req.ip);
+  if (fromExpress) return fromExpress;
+  const fromSocket = normalizeIpCandidate(req.socket?.remoteAddress);
+  if (fromSocket) return fromSocket;
+  return "unknown";
+}
+
+export interface DistributedRateLimitResult {
+  allowed: boolean;
+  attempts: number;
+  maxAttempts: number;
+  retryAfterSeconds: number;
+}
+
+export async function consumeDistributedRateLimit(
+  db: Pool,
+  params: {
+    key: string;
+    maxAttempts: number;
+    windowSeconds: number;
+  }
+): Promise<DistributedRateLimitResult> {
+  const rateKey = String(params.key || "").trim();
+  const maxAttempts = Math.max(1, Math.floor(params.maxAttempts));
+  const windowSeconds = Math.max(1, Math.floor(params.windowSeconds));
+
+  // Opportunistic bounded cleanup of expired entries (~2% of calls)
+  if (crypto.randomInt(0, 50) === 0) {
+    await db
+      .query("DELETE FROM rate_limits WHERE expires_at < NOW() - INTERVAL '1 hour'")
+      .catch(() => {});
+  }
+
+  const res = await db.query(
+    `INSERT INTO rate_limits (rate_key, attempts, window_start, expires_at, updated_at)
+     VALUES ($1, 1, NOW(), NOW() + ($2 * INTERVAL '1 second'), NOW())
+     ON CONFLICT (rate_key) DO UPDATE
+       SET attempts = CASE
+             WHEN rate_limits.expires_at <= NOW() THEN 1
+             ELSE rate_limits.attempts + 1
+           END,
+           window_start = CASE
+             WHEN rate_limits.expires_at <= NOW() THEN NOW()
+             ELSE rate_limits.window_start
+           END,
+           expires_at = CASE
+             WHEN rate_limits.expires_at <= NOW() THEN NOW() + ($2 * INTERVAL '1 second')
+             ELSE rate_limits.expires_at
+           END,
+           updated_at = NOW()
+     RETURNING attempts,
+               GREATEST(1, CEIL(EXTRACT(EPOCH FROM (expires_at - NOW()))))::int AS retry_after_seconds`,
+    [rateKey, windowSeconds]
+  );
+
+  const row = res.rows[0] || {};
+  const attempts = Number(row.attempts || 1);
+  const retryAfterSeconds = Math.max(1, Number(row.retry_after_seconds || windowSeconds));
+  return {
+    allowed: attempts <= maxAttempts,
+    attempts,
+    maxAttempts,
+    retryAfterSeconds,
+  };
+}
+
 

@@ -48,6 +48,7 @@ import {
   createCheckoutIdempotencyKey,
   getAuthHeaders,
   recoverGuestOrder,
+  requestGuestOrderRecoveryOtp,
 } from "../dbClient";
 
 declare global {
@@ -248,11 +249,24 @@ export default function CartSidebar({
   );
   const [showGuestRecoveryForm, setShowGuestRecoveryForm] = useState(false);
   const [recoveryOrderId, setRecoveryOrderId] = useState("");
+  const [recoveryIdempotencyKey, setRecoveryIdempotencyKey] = useState("");
   const [recoveryEmail, setRecoveryEmail] = useState("");
   const [recoveryPhone, setRecoveryPhone] = useState("");
+  const [recoveryOtp, setRecoveryOtp] = useState("");
+  const [recoveryOtpRequested, setRecoveryOtpRequested] = useState(false);
+  const [recoveryOtpInfo, setRecoveryOtpInfo] = useState<string | null>(null);
+  const [recoveryCooldownSec, setRecoveryCooldownSec] = useState(0);
   const [isRecoveringGuestOrder, setIsRecoveringGuestOrder] = useState(false);
   const [guestRecoveryError, setGuestRecoveryError] = useState<string | null>(null);
   const [revokingOrderId, setRevokingOrderId] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (recoveryCooldownSec <= 0) return;
+    const timer = window.setInterval(() => {
+      setRecoveryCooldownSec((prev) => (prev > 1 ? prev - 1 : 0));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [recoveryCooldownSec]);
 
   // Dispatch Notifications & Sample Bill State
   const [dispatchStatus, setDispatchStatus] = useState<OrderDispatchStatus | null>(null);
@@ -691,24 +705,17 @@ export default function CartSidebar({
       if (
         !currentUser &&
         persistErr instanceof ApiRequestError &&
-        persistErr.duplicatePrevented &&
-        customerEmail.trim() &&
-        customerPhone.trim()
+        persistErr.duplicatePrevented
       ) {
-        try {
-          const recoveredOrder = await recoverGuestOrder({
-            idempotencyKey: checkoutIdempotencyKey,
-            email: customerEmail.trim(),
-            phone: customerPhone.trim(),
-          });
-          if (onGuestOrderRecovered) {
-            onGuestOrderRecovered(recoveredOrder, true);
-          }
-          completeConfirmedOrderUi(recoveredOrder, params.preDispatchedStatus);
-          return;
-        } catch {
-          // Fall through to standard retry error below
-        }
+        if (customerEmail.trim()) setRecoveryEmail(customerEmail.trim());
+        if (customerPhone.trim()) setRecoveryPhone(customerPhone.trim());
+        if (checkoutIdempotencyKey) setRecoveryIdempotencyKey(checkoutIdempotencyKey);
+        setRecoveryOtpRequested(false);
+        setRecoveryOtp("");
+        setGuestRecoveryError(null);
+        setRecoveryOtpInfo(
+          "An order already exists for this checkout session. Verify your email with a one-time code to restore access."
+        );
       }
       console.error("Order persistence failed; retaining cart for retry:", persistErr);
       setIsPaying(false);
@@ -2814,10 +2821,35 @@ export default function CartSidebar({
                         setGuestRecoveryError(null);
                         setIsRecoveringGuestOrder(true);
                         try {
+                          if (!recoveryOtpRequested) {
+                            const otpRes = await requestGuestOrderRecoveryOtp({
+                              orderId: recoveryOrderId.trim() || undefined,
+                              idempotencyKey:
+                                !recoveryOrderId.trim() && recoveryIdempotencyKey.trim()
+                                  ? recoveryIdempotencyKey.trim()
+                                  : undefined,
+                              email: recoveryEmail.trim(),
+                              phone: recoveryPhone.trim(),
+                            });
+                            setRecoveryOtpRequested(true);
+                            setRecoveryOtp("");
+                            setRecoveryOtpInfo(
+                              otpRes.message ||
+                                "If a matching guest order exists, a 6-digit verification code has been sent to the checkout email."
+                            );
+                            setRecoveryCooldownSec(otpRes.cooldownSeconds || 60);
+                            return;
+                          }
+
                           const recovered = await recoverGuestOrder({
-                            orderId: recoveryOrderId.trim(),
+                            orderId: recoveryOrderId.trim() || undefined,
+                            idempotencyKey:
+                              !recoveryOrderId.trim() && recoveryIdempotencyKey.trim()
+                                ? recoveryIdempotencyKey.trim()
+                                : undefined,
                             email: recoveryEmail.trim(),
                             phone: recoveryPhone.trim(),
+                            otp: recoveryOtp.trim(),
                           });
                           if (onGuestOrderRecovered) {
                             onGuestOrderRecovered(recovered, false);
@@ -2833,6 +2865,9 @@ export default function CartSidebar({
                             pdfFilename: recovered.pdfFilename || pdfArtifact.filename,
                           });
                           setShowGuestRecoveryForm(false);
+                          setRecoveryOtpRequested(false);
+                          setRecoveryOtp("");
+                          setRecoveryOtpInfo(null);
                         } catch (recErr: any) {
                           setGuestRecoveryError(
                             recErr?.message || "Could not verify guest order details."
@@ -2844,16 +2879,18 @@ export default function CartSidebar({
                       className="space-y-2.5 pt-1"
                     >
                       <p className="text-[11px] text-zinc-400 leading-relaxed">
-                        Enter your Order ID together with the matching checkout email and phone
-                        number to restore secure invoice access.
+                        {recoveryOtpRequested
+                          ? "Enter the 6-digit verification code sent to your checkout email."
+                          : "Enter your Order ID together with your checkout email and phone number to receive a one-time email verification code."}
                       </p>
                       <input
                         type="text"
-                        required
+                        required={!recoveryIdempotencyKey}
+                        disabled={recoveryOtpRequested}
                         placeholder="Order ID (e.g. ORD-AB12CD34)"
                         value={recoveryOrderId}
                         onChange={(e) => setRecoveryOrderId(e.target.value)}
-                        className={`w-full px-3 py-2 rounded-xl border text-xs outline-none ${
+                        className={`w-full px-3 py-2 rounded-xl border text-xs outline-none disabled:opacity-60 ${
                           isDark
                             ? "bg-zinc-900 border-zinc-700 text-zinc-100 placeholder-zinc-500"
                             : "bg-white border-zinc-200 text-zinc-900"
@@ -2862,10 +2899,11 @@ export default function CartSidebar({
                       <input
                         type="email"
                         required
+                        disabled={recoveryOtpRequested}
                         placeholder="Checkout Email Address"
                         value={recoveryEmail}
                         onChange={(e) => setRecoveryEmail(e.target.value)}
-                        className={`w-full px-3 py-2 rounded-xl border text-xs outline-none ${
+                        className={`w-full px-3 py-2 rounded-xl border text-xs outline-none disabled:opacity-60 ${
                           isDark
                             ? "bg-zinc-900 border-zinc-700 text-zinc-100 placeholder-zinc-500"
                             : "bg-white border-zinc-200 text-zinc-900"
@@ -2874,15 +2912,90 @@ export default function CartSidebar({
                       <input
                         type="tel"
                         required
+                        disabled={recoveryOtpRequested}
                         placeholder="Checkout Phone Number"
                         value={recoveryPhone}
                         onChange={(e) => setRecoveryPhone(e.target.value)}
-                        className={`w-full px-3 py-2 rounded-xl border text-xs outline-none ${
+                        className={`w-full px-3 py-2 rounded-xl border text-xs outline-none disabled:opacity-60 ${
                           isDark
                             ? "bg-zinc-900 border-zinc-700 text-zinc-100 placeholder-zinc-500"
                             : "bg-white border-zinc-200 text-zinc-900"
                         }`}
                       />
+                      {recoveryOtpRequested && (
+                        <>
+                          <input
+                            type="text"
+                            inputMode="numeric"
+                            pattern="[0-9]{6}"
+                            maxLength={6}
+                            required
+                            placeholder="6-Digit Email Verification Code (OTP)"
+                            value={recoveryOtp}
+                            onChange={(e) =>
+                              setRecoveryOtp(e.target.value.replace(/[^0-9]/g, "").slice(0, 6))
+                            }
+                            className={`w-full px-3 py-2 rounded-xl border text-xs font-mono tracking-[0.25em] text-center outline-none ${
+                              isDark
+                                ? "bg-zinc-900 border-emerald-500/40 text-zinc-100 placeholder-zinc-500 placeholder:tracking-normal"
+                                : "bg-white border-emerald-500/40 text-zinc-900 placeholder:tracking-normal"
+                            }`}
+                          />
+                          {recoveryOtpInfo && (
+                            <p className="text-[11px] text-emerald-400 leading-relaxed">
+                              {recoveryOtpInfo}
+                            </p>
+                          )}
+                          <div className="flex items-center justify-between text-[11px]">
+                            <button
+                              type="button"
+                              disabled={recoveryCooldownSec > 0 || isRecoveringGuestOrder}
+                              onClick={async () => {
+                                if (recoveryCooldownSec > 0 || isRecoveringGuestOrder) return;
+                                setGuestRecoveryError(null);
+                                setIsRecoveringGuestOrder(true);
+                                try {
+                                  const otpRes = await requestGuestOrderRecoveryOtp({
+                                    orderId: recoveryOrderId.trim() || undefined,
+                                    idempotencyKey:
+                                      !recoveryOrderId.trim() && recoveryIdempotencyKey.trim()
+                                        ? recoveryIdempotencyKey.trim()
+                                        : undefined,
+                                    email: recoveryEmail.trim(),
+                                    phone: recoveryPhone.trim(),
+                                  });
+                                  setRecoveryOtpInfo(otpRes.message);
+                                  setRecoveryCooldownSec(otpRes.cooldownSeconds || 60);
+                                } catch (resendErr: any) {
+                                  setGuestRecoveryError(
+                                    resendErr?.message || "Unable to resend verification code right now."
+                                  );
+                                } finally {
+                                  setIsRecoveringGuestOrder(false);
+                                }
+                              }}
+                              className="text-emerald-400 hover:underline disabled:opacity-50 disabled:no-underline cursor-pointer"
+                            >
+                              {recoveryCooldownSec > 0
+                                ? `Resend code in ${recoveryCooldownSec}s`
+                                : "Resend OTP"}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={isRecoveringGuestOrder}
+                              onClick={() => {
+                                setRecoveryOtpRequested(false);
+                                setRecoveryOtp("");
+                                setRecoveryOtpInfo(null);
+                                setGuestRecoveryError(null);
+                              }}
+                              className="text-zinc-400 hover:text-zinc-200 cursor-pointer"
+                            >
+                              Edit details
+                            </button>
+                          </div>
+                        </>
+                      )}
                       {guestRecoveryError && (
                         <p className="text-[11px] text-red-400">{guestRecoveryError}</p>
                       )}
@@ -2900,7 +3013,7 @@ export default function CartSidebar({
                         ) : (
                           <RefreshCw className="w-3.5 h-3.5" />
                         )}
-                        Verify &amp; Restore Order
+                        {recoveryOtpRequested ? "Verify & Restore Order" : "Send Verification Code"}
                       </button>
                     </form>
                   )}

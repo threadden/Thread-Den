@@ -195,7 +195,35 @@ CREATE TABLE IF NOT EXISTS guest_order_tokens (
 CREATE INDEX IF NOT EXISTS idx_guest_order_tokens_hash
   ON guest_order_tokens (token_hash) WHERE revoked_at IS NULL;
 
--- 7. Row Level Security (RLS) for Server-Side Express Architecture
+-- 7. Guest Order Recovery OTPs (stores ONLY HMAC-SHA256 hash, 5-min expiry, single-use)
+CREATE TABLE IF NOT EXISTS guest_recovery_otps (
+  id TEXT PRIMARY KEY,
+  order_id TEXT NOT NULL UNIQUE REFERENCES orders(id) ON DELETE CASCADE,
+  otp_hash TEXT NOT NULL,
+  expires_at TIMESTAMPTZ NOT NULL,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  max_attempts INTEGER NOT NULL DEFAULT 5,
+  last_sent_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  used_at TIMESTAMPTZ,
+  created_ts TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_guest_recovery_otps_active
+  ON guest_recovery_otps (order_id, expires_at) WHERE used_at IS NULL;
+
+-- 8. Distributed Rate Limiting Store (PostgreSQL-backed for serverless instances)
+CREATE TABLE IF NOT EXISTS rate_limits (
+  rate_key TEXT PRIMARY KEY,
+  attempts INTEGER NOT NULL DEFAULT 1,
+  window_start TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  expires_at TIMESTAMPTZ NOT NULL,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_rate_limits_expires_at
+  ON rate_limits (expires_at);
+
+-- 9. Row Level Security (RLS) for Server-Side Express Architecture
 -- All database operations execute through the trusted Express backend (`postgres` / `service_role`).
 -- Enabling RLS with no permissive policies for `anon` or `authenticated` blocks direct
 -- browser PostgREST exposure while allowing the backend connection full operational access.
@@ -209,6 +237,9 @@ ALTER TABLE fulfillment_outbox ENABLE ROW LEVEL SECURITY;
 ALTER TABLE fulfillment_deliveries ENABLE ROW LEVEL SECURITY;
 ALTER TABLE unreconciled_payments ENABLE ROW LEVEL SECURITY;
 ALTER TABLE guest_order_tokens ENABLE ROW LEVEL SECURITY;
+ALTER TABLE guest_recovery_otps ENABLE ROW LEVEL SECURITY;
+ALTER TABLE rate_limits ENABLE ROW LEVEL SECURITY;
 
-REVOKE ALL ON TABLE users, admins, products, orders, reviews, payment_sessions, fulfillment_outbox, fulfillment_deliveries, unreconciled_payments, guest_order_tokens FROM anon;
-REVOKE ALL ON TABLE users, admins, products, orders, reviews, payment_sessions, fulfillment_outbox, fulfillment_deliveries, unreconciled_payments, guest_order_tokens FROM authenticated;
+REVOKE ALL ON TABLE users, admins, products, orders, reviews, payment_sessions, fulfillment_outbox, fulfillment_deliveries, unreconciled_payments, guest_order_tokens, guest_recovery_otps, rate_limits FROM anon;
+REVOKE ALL ON TABLE users, admins, products, orders, reviews, payment_sessions, fulfillment_outbox, fulfillment_deliveries, unreconciled_payments, guest_order_tokens, guest_recovery_otps, rate_limits FROM authenticated;
+

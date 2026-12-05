@@ -16,7 +16,11 @@ const moduleDirname = path.dirname(moduleFilename);
 
 const app = express();
 
-app.set("trust proxy", 1);
+const trustProxyHops = Number(process.env.TRUST_PROXY_HOPS || "1");
+app.set(
+  "trust proxy",
+  Number.isFinite(trustProxyHops) && trustProxyHops >= 0 ? trustProxyHops : 1
+);
 app.disable("x-powered-by");
 
 // Security headers (CSP, X-Content-Type-Options, X-Frame-Options, Referrer-Policy, Permissions-Policy)

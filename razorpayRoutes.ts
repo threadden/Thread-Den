@@ -873,7 +873,6 @@ export function registerRazorpayRoutes(app: express.Application) {
         billNumber,
         paymentChannel,
         isGuest: !userId,
-        ...(guestOrderToken ? { guestOrderToken } : {}),
       });
     } catch (err: any) {
       const mapped = mapRazorpaySdkError(err);
@@ -969,7 +968,6 @@ export function registerRazorpayRoutes(app: express.Application) {
         currency: order.currency,
         receipt: order.receipt,
         key_id: keyId,
-        ...(guestOrderToken ? { guestOrderToken } : {}),
       });
     } catch (err: any) {
       const mapped = mapRazorpaySdkError(err);

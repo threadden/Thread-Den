@@ -578,14 +578,38 @@ export async function restoreGuestOrderSession(): Promise<Order[]> {
   }
 }
 
+export interface GuestOtpRequestResult {
+  otpRequested: boolean;
+  expiresInSeconds: number;
+  cooldownSeconds: number;
+  message: string;
+}
+
+export async function requestGuestOrderRecoveryOtp(payload: {
+  orderId?: string;
+  idempotencyKey?: string;
+  email: string;
+  phone: string;
+}): Promise<GuestOtpRequestResult> {
+  return apiFetch<GuestOtpRequestResult>(
+    "/api/db/guest-orders/recover/request-otp",
+    {
+      method: "POST",
+      tokenMode: "none",
+      body: JSON.stringify(payload),
+    }
+  );
+}
+
 export async function recoverGuestOrder(payload: {
   orderId?: string;
   idempotencyKey?: string;
   email: string;
   phone: string;
+  otp: string;
 }): Promise<Order> {
   const data = await apiFetch<{ order: Order; recovered?: boolean }>(
-    "/api/db/guest-orders/recover",
+    "/api/db/guest-orders/recover/verify-otp",
     {
       method: "POST",
       tokenMode: "none",
