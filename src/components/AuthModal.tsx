@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useRef } from "react";
 import {
   X,
   User,
@@ -23,6 +23,10 @@ import {
   claimAdminAccount,
   verifyAdminCredentials,
 } from "../dbClient";
+import {
+  CUSTOMER_AUTH_MESSAGES,
+  getCustomerAuthErrorMessage,
+} from "../utils/customerAuthFeedback";
 
 // Streetwear avatar presets for customer signup
 const AVATAR_PRESETS = [
@@ -37,8 +41,13 @@ const AVATAR_PRESETS = [
 export interface AuthModalProps {
   isOpen: boolean;
   onClose: () => void;
-  onCustomerLogin: (user: UserProfile) => void;
+  onCustomerLogin: (user: UserProfile, mode?: "signin" | "signup") => void;
   onAdminLogin: () => void;
+  onCustomerAuthToast?: (toast: {
+    type: "success" | "error";
+    title: string;
+    message: string;
+  }) => void;
   theme: "dark" | "light";
   brandName: string;
   initialRole?: "customer" | "admin";
@@ -55,6 +64,7 @@ export default function AuthModal({
   onClose,
   onCustomerLogin,
   onAdminLogin,
+  onCustomerAuthToast,
   theme,
   brandName,
   initialRole = "customer",
@@ -89,6 +99,8 @@ export default function AuthModal({
   const [adminError, setAdminError] = useState("");
   const [isAdminLoading, setIsAdminLoading] = useState(false);
   const [isCheckingDb, setIsCheckingDb] = useState(false);
+  const [customerSubmittingMode, setCustomerSubmittingMode] = useState<"signin" | "signup" | null>(null);
+  const customerSubmittingRef = useRef(false);
   const [adminStatus, setAdminStatus] = useState<{
     loaded: boolean;
     configured: boolean;
@@ -108,6 +120,9 @@ export default function AuthModal({
       setAdminError("");
       setAdminPassword("");
       setAdminConfirmPassword("");
+      customerSubmittingRef.current = false;
+      setIsCheckingDb(false);
+      setCustomerSubmittingMode(null);
       getAdminAuthStatus()
         .then((status) => {
           setAdminStatus({
@@ -133,39 +148,65 @@ export default function AuthModal({
   const isDark = theme === "dark";
 
   // -------------------------------------------------------------
-  // CUSTOMER LOGIN: SUBMIT (Phone or Email + Password via PostgreSQL)
+  // CUSTOMER LOGIN: SUBMIT (Phone or Email + Password)
   // -------------------------------------------------------------
   const handleCustomerLoginSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (customerSubmittingRef.current || isCheckingDb) return;
     setCustomerError("");
 
     const credentialValue = customerLoginCredential.trim();
     if (!credentialValue) {
-      setCustomerError(
+      const msg =
         loginMethod === "phone"
           ? "Please enter your registered phone number."
-          : "Please enter your registered email ID."
-      );
+          : "Please enter your registered email ID.";
+      setCustomerError(msg);
+      onCustomerAuthToast?.({
+        type: "error",
+        title: "Sign in incomplete",
+        message: msg,
+      });
       return;
     }
 
     if (loginMethod === "phone") {
       const digits = credentialValue.replace(/[^0-9]/g, "");
       if (digits.length < 7) {
-        setCustomerError("Please enter a valid registered phone number (at least 7 digits).");
+        const msg = "Please enter a valid registered phone number (at least 7 digits).";
+        setCustomerError(msg);
+        onCustomerAuthToast?.({
+          type: "error",
+          title: "Invalid phone number",
+          message: msg,
+        });
         return;
       }
     } else if (!credentialValue.includes("@") || !credentialValue.includes(".")) {
-      setCustomerError("Please enter a valid registered email ID.");
+      const msg = "Please enter a valid registered email ID.";
+      setCustomerError(msg);
+      onCustomerAuthToast?.({
+        type: "error",
+        title: "Invalid email address",
+        message: msg,
+      });
       return;
     }
 
     if (!customerLoginPassword) {
-      setCustomerError("Please enter your password.");
+      const msg = "Please enter your password.";
+      setCustomerError(msg);
+      onCustomerAuthToast?.({
+        type: "error",
+        title: "Password required",
+        message: msg,
+      });
       return;
     }
 
+    customerSubmittingRef.current = true;
     setIsCheckingDb(true);
+    setCustomerSubmittingMode("signin");
     try {
       const matchedUser = await loginCustomerAccount(
         credentialValue,
@@ -173,13 +214,19 @@ export default function AuthModal({
         loginMethod
       );
       setCustomerLoginPassword("");
-      onCustomerLogin(matchedUser);
-    } catch (err: any) {
-      setCustomerError(
-        err?.message || "Unable to access the PostgreSQL account database. Please try again."
-      );
+      onCustomerLogin(matchedUser, "signin");
+    } catch (err: unknown) {
+      const friendlyMsg = getCustomerAuthErrorMessage(err, "signin", loginMethod);
+      setCustomerError(friendlyMsg);
+      onCustomerAuthToast?.({
+        type: "error",
+        title: "Sign in failed",
+        message: friendlyMsg,
+      });
     } finally {
+      customerSubmittingRef.current = false;
       setIsCheckingDb(false);
+      setCustomerSubmittingMode(null);
     }
   };
 
@@ -188,6 +235,7 @@ export default function AuthModal({
   // -------------------------------------------------------------
   const handleCustomerSignupSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (customerSubmittingRef.current || isCheckingDb) return;
     setCustomerError("");
 
     const cleanName = signupName.trim();
@@ -196,27 +244,53 @@ export default function AuthModal({
     const cleanPassword = signupPassword;
 
     if (!cleanName) {
-      setCustomerError("Please enter your full name.");
+      const msg = "Please enter your full name.";
+      setCustomerError(msg);
+      onCustomerAuthToast?.({
+        type: "error",
+        title: "Could not create account",
+        message: msg,
+      });
       return;
     }
 
     const digitsOnly = cleanPhone.replace(/[^0-9]/g, "");
     if (digitsOnly.length < 8) {
-      setCustomerError("Please enter a valid phone number (at least 8 digits).");
+      const msg = "Please enter a valid phone number (at least 8 digits).";
+      setCustomerError(msg);
+      onCustomerAuthToast?.({
+        type: "error",
+        title: "Could not create account",
+        message: msg,
+      });
       return;
     }
 
     if (!cleanEmail || !cleanEmail.includes("@") || !cleanEmail.includes(".")) {
-      setCustomerError("Please enter a valid email ID.");
+      const msg = "Please enter a valid email ID.";
+      setCustomerError(msg);
+      onCustomerAuthToast?.({
+        type: "error",
+        title: "Could not create account",
+        message: msg,
+      });
       return;
     }
 
     if (!cleanPassword || cleanPassword.length < 4) {
-      setCustomerError("Please create a password (at least 4 characters).");
+      const msg = "Please create a password (at least 4 characters).";
+      setCustomerError(msg);
+      onCustomerAuthToast?.({
+        type: "error",
+        title: "Could not create account",
+        message: msg,
+      });
       return;
     }
 
+    customerSubmittingRef.current = true;
     setIsCheckingDb(true);
+    setCustomerSubmittingMode("signup");
     try {
       const newUser = await signupCustomerAccount({
         name: cleanName,
@@ -226,13 +300,19 @@ export default function AuthModal({
         avatarUrl: selectedAvatar,
       });
       setSignupPassword("");
-      onCustomerLogin(newUser);
-    } catch (err: any) {
-      setCustomerError(
-        err?.message || "Failed to save your account in the PostgreSQL database. Please try again."
-      );
+      onCustomerLogin(newUser, "signup");
+    } catch (err: unknown) {
+      const friendlyMsg = getCustomerAuthErrorMessage(err, "signup");
+      setCustomerError(friendlyMsg);
+      onCustomerAuthToast?.({
+        type: "error",
+        title: "Could not create account",
+        message: friendlyMsg,
+      });
     } finally {
+      customerSubmittingRef.current = false;
       setIsCheckingDb(false);
+      setCustomerSubmittingMode(null);
     }
   };
 
@@ -419,11 +499,12 @@ export default function AuthModal({
                 {/* CUSTOMER OPTION (DEFAULT) */}
                 <button
                   type="button"
+                  disabled={isCheckingDb}
                   onClick={() => {
                     setRole("customer");
                     setCustomerError("");
                   }}
-                  className={`py-2.5 px-3 rounded-xl flex items-center justify-center gap-2 text-xs font-bold transition-all relative ${
+                  className={`py-2.5 px-3 rounded-xl flex items-center justify-center gap-2 text-xs font-bold transition-all relative disabled:opacity-60 ${
                     role === "customer"
                       ? isDark
                         ? "bg-zinc-900 text-white shadow-md border border-zinc-700/80"
@@ -449,11 +530,12 @@ export default function AuthModal({
                 {/* ADMIN OPTION (UNCHANGED) */}
                 <button
                   type="button"
+                  disabled={isCheckingDb}
                   onClick={() => {
                     setRole("admin");
                     setAdminError("");
                   }}
-                  className={`py-2.5 px-3 rounded-xl flex items-center justify-center gap-2 text-xs font-bold transition-all relative ${
+                  className={`py-2.5 px-3 rounded-xl flex items-center justify-center gap-2 text-xs font-bold transition-all relative disabled:opacity-60 ${
                     role === "admin"
                       ? isDark
                         ? "bg-zinc-900 text-amber-400 shadow-md border border-amber-500/40"
@@ -498,11 +580,12 @@ export default function AuthModal({
                 >
                   <button
                     type="button"
+                    disabled={isCheckingDb}
                     onClick={() => {
                       setCustomerMode("signin");
                       setCustomerError("");
                     }}
-                    className={`py-2 text-xs font-bold rounded-lg transition-all cursor-pointer ${
+                    className={`py-2 text-xs font-bold rounded-lg transition-all cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed ${
                       customerMode === "signin"
                         ? isDark
                           ? "bg-zinc-800 text-white shadow-xs"
@@ -515,11 +598,12 @@ export default function AuthModal({
                   </button>
                   <button
                     type="button"
+                    disabled={isCheckingDb}
                     onClick={() => {
                       setCustomerMode("signup");
                       setCustomerError("");
                     }}
-                    className={`py-2 text-xs font-bold rounded-lg transition-all cursor-pointer ${
+                    className={`py-2 text-xs font-bold rounded-lg transition-all cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed ${
                       customerMode === "signup"
                         ? isDark
                           ? "bg-zinc-800 text-white shadow-xs"
@@ -531,18 +615,6 @@ export default function AuthModal({
                     Sign Up
                   </button>
                 </div>
-
-                {/* Database Loading State */}
-                {isCheckingDb && (
-                  <motion.div
-                    initial={{ opacity: 0, y: -6 }}
-                    animate={{ opacity: 1, y: 0 }}
-                    className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/25 text-amber-300 text-xs flex items-center gap-2 font-medium"
-                  >
-                    <RefreshCw className="w-4 h-4 shrink-0 animate-spin text-amber-400" />
-                    <span>Connecting to PostgreSQL Database...</span>
-                  </motion.div>
-                )}
 
                 {/* Error Banner */}
                 {customerError && (
@@ -577,12 +649,13 @@ export default function AuthModal({
                         >
                           <button
                             type="button"
+                            disabled={isCheckingDb}
                             onClick={() => {
                               setLoginMethod("phone");
                               setCustomerLoginCredential("");
                               setCustomerError("");
                             }}
-                            className={`px-2 py-0.5 rounded-md transition-all cursor-pointer flex items-center gap-1 ${
+                            className={`px-2 py-0.5 rounded-md transition-all cursor-pointer flex items-center gap-1 disabled:opacity-60 disabled:cursor-not-allowed ${
                               loginMethod === "phone"
                                 ? "bg-emerald-500 text-zinc-950"
                                 : "text-zinc-400 hover:text-zinc-200"
@@ -594,12 +667,13 @@ export default function AuthModal({
                           </button>
                           <button
                             type="button"
+                            disabled={isCheckingDb}
                             onClick={() => {
                               setLoginMethod("email");
                               setCustomerLoginCredential("");
                               setCustomerError("");
                             }}
-                            className={`px-2 py-0.5 rounded-md transition-all cursor-pointer flex items-center gap-1 ${
+                            className={`px-2 py-0.5 rounded-md transition-all cursor-pointer flex items-center gap-1 disabled:opacity-60 disabled:cursor-not-allowed ${
                               loginMethod === "email"
                                 ? "bg-emerald-500 text-zinc-950"
                                 : "text-zinc-400 hover:text-zinc-200"
@@ -682,26 +756,39 @@ export default function AuthModal({
                     <button
                       type="submit"
                       disabled={isCheckingDb}
-                      className={`w-full py-3.5 px-4 rounded-2xl font-display font-bold text-xs flex items-center justify-center gap-2 shadow-lg transition-all active:scale-98 cursor-pointer disabled:opacity-60 ${
+                      aria-busy={isCheckingDb && customerSubmittingMode === "signin"}
+                      className={`w-full py-3.5 px-4 rounded-2xl font-display font-bold text-xs flex items-center justify-center gap-2 shadow-lg transition-all active:scale-98 disabled:opacity-75 disabled:cursor-not-allowed ${
+                        isCheckingDb ? "cursor-not-allowed" : "cursor-pointer"
+                      } ${
                         isDark
                           ? "bg-emerald-500 hover:bg-emerald-400 text-zinc-950 font-black shadow-emerald-500/20"
                           : "bg-zinc-950 hover:bg-zinc-800 text-white shadow-zinc-950/20"
                       }`}
                       id="submit-customer-signin-btn"
                     >
-                      <span>Login</span>
-                      <ArrowRight className="w-4 h-4" />
+                      {isCheckingDb && customerSubmittingMode === "signin" ? (
+                        <span className="flex items-center gap-2" role="status" aria-live="polite">
+                          <RefreshCw className="w-4 h-4 animate-spin" />
+                          <span>{CUSTOMER_AUTH_MESSAGES.loginLoading}</span>
+                        </span>
+                      ) : (
+                        <>
+                          <span>Login</span>
+                          <ArrowRight className="w-4 h-4" />
+                        </>
+                      )}
                     </button>
 
                     <p className="text-center text-xs text-zinc-500 pt-1">
                       New customer?{" "}
                       <button
                         type="button"
+                        disabled={isCheckingDb}
                         onClick={() => {
                           setCustomerMode("signup");
                           setCustomerError("");
                         }}
-                        className="text-emerald-500 font-bold hover:underline"
+                        className="text-emerald-500 font-bold hover:underline disabled:opacity-50 disabled:cursor-not-allowed"
                       >
                         Create an account
                       </button>
@@ -869,26 +956,39 @@ export default function AuthModal({
                     <button
                       type="submit"
                       disabled={isCheckingDb}
-                      className={`w-full py-3.5 px-4 rounded-2xl font-display font-bold text-xs flex items-center justify-center gap-2 shadow-lg transition-all active:scale-98 cursor-pointer disabled:opacity-60 ${
+                      aria-busy={isCheckingDb && customerSubmittingMode === "signup"}
+                      className={`w-full py-3.5 px-4 rounded-2xl font-display font-bold text-xs flex items-center justify-center gap-2 shadow-lg transition-all active:scale-98 disabled:opacity-75 disabled:cursor-not-allowed ${
+                        isCheckingDb ? "cursor-not-allowed" : "cursor-pointer"
+                      } ${
                         isDark
                           ? "bg-emerald-500 hover:bg-emerald-400 text-zinc-950 font-black shadow-emerald-500/20"
                           : "bg-zinc-950 hover:bg-zinc-800 text-white"
                       }`}
                       id="submit-customer-signup-btn"
                     >
-                      <span>Create Account</span>
-                      <ArrowRight className="w-4 h-4" />
+                      {isCheckingDb && customerSubmittingMode === "signup" ? (
+                        <span className="flex items-center gap-2" role="status" aria-live="polite">
+                          <RefreshCw className="w-4 h-4 animate-spin" />
+                          <span>{CUSTOMER_AUTH_MESSAGES.signupLoading}</span>
+                        </span>
+                      ) : (
+                        <>
+                          <span>Create Account</span>
+                          <ArrowRight className="w-4 h-4" />
+                        </>
+                      )}
                     </button>
 
                     <p className="text-center text-xs text-zinc-500 pt-1">
                       Already have an account?{" "}
                       <button
                         type="button"
+                        disabled={isCheckingDb}
                         onClick={() => {
                           setCustomerMode("signin");
                           setCustomerError("");
                         }}
-                        className="text-emerald-500 font-bold hover:underline"
+                        className="text-emerald-500 font-bold hover:underline disabled:opacity-50 disabled:cursor-not-allowed"
                       >
                         Login
                       </button>

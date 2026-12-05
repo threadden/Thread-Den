@@ -44,6 +44,7 @@ import Hero from "./components/Hero";
 import ProductCard from "./components/ProductCard";
 import Testimonials from "./components/Testimonials";
 import PushNotificationCenter, { PushNotification } from "./components/PushNotificationCenter";
+import { CUSTOMER_AUTH_MESSAGES } from "./utils/customerAuthFeedback";
 import Footer from "./components/Footer";
 import IntroSplash from "./components/IntroSplash";
 
@@ -175,7 +176,28 @@ export default function App() {
     currencySymbol: string;
   } | null>(null);
 
-  const handleCustomerLogin = (user: UserProfile) => {
+  const showCustomerAuthToast = (toast: {
+    type: "success" | "error";
+    title: string;
+    message: string;
+  }) => {
+    const newNotif: PushNotification = {
+      id: `customer_auth_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      title: toast.title,
+      body: toast.message,
+      timestamp: new Date().toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit" }),
+      variant: toast.type === "success" ? "customer-auth-success" : "customer-auth-error",
+      autoDismissMs: toast.type === "success" ? 4200 : 5000,
+    };
+    setNotifications((prev) => [
+      newNotif,
+      ...prev.filter(
+        (n) => n.variant !== "customer-auth-success" && n.variant !== "customer-auth-error"
+      ),
+    ]);
+  };
+
+  const handleCustomerLogin = (user: UserProfile, mode: "signin" | "signup" = "signin") => {
     setCurrentUser(user);
     setRestoredGuestOrders([]);
     if (Array.isArray(user.wishlistProductIds) && user.wishlistProductIds.length > 0) {
@@ -189,15 +211,14 @@ export default function App() {
     if (!wasCheckoutFlow) {
       setIsAccountOpen(true);
     }
-    setNotifications((prev) => [
-      {
-        id: `notif_${Date.now()}`,
-        title: `👋 Welcome, ${user.name}`,
-        body: `Signed in as ${user.name}. Your account is now active.`,
-        timestamp: new Date().toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit" }),
-      },
-      ...prev,
-    ]);
+    showCustomerAuthToast({
+      type: "success",
+      title: mode === "signup" ? `Welcome, ${user.name}` : `Welcome back, ${user.name}`,
+      message:
+        mode === "signup"
+          ? CUSTOMER_AUTH_MESSAGES.signupSuccess
+          : CUSTOMER_AUTH_MESSAGES.loginSuccess,
+    });
   };
 
   const [isAccountOpen, setIsAccountOpen] = useState<boolean>(false);
@@ -1674,6 +1695,7 @@ export default function App() {
             }}
             onCustomerLogin={handleCustomerLogin}
             onAdminLogin={handleAdminSuccess}
+            onCustomerAuthToast={showCustomerAuthToast}
             theme={theme}
             brandName={brandName}
             initialRole="customer"
@@ -1781,7 +1803,8 @@ export default function App() {
             isOpen={isAccountOpen}
             onClose={() => setIsAccountOpen(false)}
             currentUser={currentUser}
-            onLogin={(user) => handleCustomerLogin(user)}
+            onLogin={(user, mode) => handleCustomerLogin(user, mode)}
+            onCustomerAuthToast={showCustomerAuthToast}
             onLogout={() => {
               clearCustomerToken();
               setCurrentUser(null);

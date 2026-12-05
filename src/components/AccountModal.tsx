@@ -49,7 +49,12 @@ interface AccountModalProps {
   isOpen: boolean;
   onClose: () => void;
   currentUser: UserProfile | null;
-  onLogin: (user: UserProfile) => void;
+  onLogin: (user: UserProfile, mode?: "signin" | "signup") => void;
+  onCustomerAuthToast?: (toast: {
+    type: "success" | "error";
+    title: string;
+    message: string;
+  }) => void;
   onLogout: () => void;
   onUpdateUser: (updatedUser: UserProfile) => void;
   userOrders: Order[];
@@ -80,6 +85,7 @@ export default function AccountModal({
   onClose,
   currentUser,
   onLogin,
+  onCustomerAuthToast,
   onLogout,
   onUpdateUser,
   userOrders,
@@ -283,13 +289,14 @@ Thank you for shopping with Thread Den Streetwear!
       <AuthModal
         isOpen={isOpen}
         onClose={onClose}
-        onCustomerLogin={(user) => {
-          onLogin(user);
+        onCustomerLogin={(user, mode) => {
+          onLogin(user, mode);
         }}
         onAdminLogin={() => {
           if (onAdminLogin) onAdminLogin();
           onClose();
         }}
+        onCustomerAuthToast={onCustomerAuthToast}
         theme={theme}
         brandName={brandName}
         initialRole="customer"
