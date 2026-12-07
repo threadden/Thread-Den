@@ -41,8 +41,14 @@ import {
 } from "../types";
 import {
   generateOrderPDF,
+  downloadOrderPDF,
+  preloadInvoiceAssets,
   GeneratedOrderPdfResult,
 } from "../utils/generateOrderPDF";
+import {
+  calculateInvoiceBreakdown,
+  formatIndianCurrency,
+} from "../utils/invoiceCalculations";
 import {
   ApiRequestError,
   createCheckoutIdempotencyKey,
@@ -81,7 +87,7 @@ interface CartSidebarProps {
       status?: Order["status"];
       paymentMethod?: string;
       paymentChannel?: "cod" | "upi" | "card";
-      paymentStatus?: "unpaid" | "paid";
+      paymentStatus?: "unpaid" | "paid" | "failed";
       transactionId?: string;
       billNumber?: string;
       razorpayOrderId?: string;
@@ -259,6 +265,12 @@ export default function CartSidebar({
   const [isRecoveringGuestOrder, setIsRecoveringGuestOrder] = useState(false);
   const [guestRecoveryError, setGuestRecoveryError] = useState<string | null>(null);
   const [revokingOrderId, setRevokingOrderId] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (isOpen) {
+      void preloadInvoiceAssets();
+    }
+  }, [isOpen]);
 
   useEffect(() => {
     if (recoveryCooldownSec <= 0) return;
@@ -1340,49 +1352,46 @@ export default function CartSidebar({
     }
   };
 
-  // Download professional PDF Invoice generated via jsPDF (with server fallback)
+  // Download authoritative backend PDF Invoice (with offline jsPDF fallback)
   const handleDownloadReceipt = async () => {
     if (!createdOrder) return;
     setIsDownloading(true);
+    const billNo = createdOrder.billNumber || `BILL-${createdOrder.id}`;
+    const targetFilename = `${brandName.replace(/[^a-zA-Z0-9]+/g, "_")}_Invoice_${billNo}.pdf`;
     try {
-      let pdfArtifact = generatedOrderPdf;
-      if (!pdfArtifact || pdfArtifact.orderId !== createdOrder.id) {
-        pdfArtifact = generateOrderPDF(createdOrder, {
+      const resp = await fetch("/api/bills/pdf", {
+        method: "POST",
+        credentials: "include",
+        headers: {
+          ...getAuthHeaders("customer"),
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          orderId: createdOrder.id,
+          currencySymbol,
+          brandName,
+          download: true,
+        }),
+      });
+      if (!resp.ok) throw new Error(`Server PDF returned ${resp.status}`);
+      const blob = await resp.blob();
+      const url = URL.createObjectURL(blob);
+      const element = document.createElement("a");
+      element.href = url;
+      element.download = targetFilename;
+      document.body.appendChild(element);
+      element.click();
+      document.body.removeChild(element);
+      setTimeout(() => URL.revokeObjectURL(url), 1500);
+    } catch (serverPdfErr) {
+      console.warn("Falling back to local jsPDF invoice download:", serverPdfErr);
+      try {
+        await preloadInvoiceAssets();
+        const pdfArtifact = downloadOrderPDF(createdOrder, {
           brandName,
           currencySymbol,
         });
         setGeneratedOrderPdf(pdfArtifact);
-      }
-      pdfArtifact.download();
-    } catch (clientPdfErr) {
-      console.warn("jsPDF download fallback triggered:", clientPdfErr);
-      try {
-        const billNo = createdOrder.billNumber || `BILL-${createdOrder.id}`;
-        const targetFilename = `${brandName.replace(/[^a-zA-Z0-9]+/g, "_")}_Invoice_${billNo}.pdf`;
-        const resp = await fetch("/api/bills/pdf", {
-          method: "POST",
-          credentials: "include",
-          headers: {
-            ...getAuthHeaders("customer"),
-            "Content-Type": "application/json",
-          },
-          body: JSON.stringify({
-            orderId: createdOrder.id,
-            currencySymbol,
-            brandName,
-            download: true,
-          }),
-        });
-        if (!resp.ok) throw new Error("Failed to generate PDF bill.");
-        const blob = await resp.blob();
-        const url = URL.createObjectURL(blob);
-        const element = document.createElement("a");
-        element.href = url;
-        element.download = targetFilename;
-        document.body.appendChild(element);
-        element.click();
-        document.body.removeChild(element);
-        setTimeout(() => URL.revokeObjectURL(url), 1500);
       } catch (err) {
         console.error("PDF download failed:", err);
       }
@@ -1934,58 +1943,64 @@ export default function CartSidebar({
                 </div>
 
                 {/* Subtotals breakdown */}
-                <div
-                  className={`border-t pt-2.5 space-y-1.5 text-[11px] tabular-nums ${
-                    isDark ? "border-zinc-800" : "border-zinc-200"
-                  }`}
-                >
-                  <div className="flex justify-between text-zinc-400">
-                    <span>Subtotal</span>
-                    <span>
-                      {currencySymbol}
-                      {(
-                        createdOrder.totalAmount -
-                        (createdOrder.deliveryMethod === "delivery" ? 100 : 0)
-                      ).toLocaleString()}
-                    </span>
-                  </div>
-                  <div className="flex justify-between text-zinc-400">
-                    <span>Delivery Charges</span>
-                    <span>
-                      {createdOrder.deliveryMethod === "delivery"
-                        ? `${currencySymbol}100`
-                        : "Free"}
-                    </span>
-                  </div>
-                  <div className="flex justify-between text-zinc-500 text-[10px]">
-                    <span>GST (5% Included)</span>
-                    <span>
-                      {currencySymbol}
-                      {Math.round(createdOrder.totalAmount * 0.0476).toLocaleString()}
-                    </span>
-                  </div>
-                  <div
-                    className={`flex justify-between text-sm font-bold pt-2 border-t border-dashed ${
-                      isDark ? "border-zinc-800 text-white" : "border-zinc-200 text-zinc-950"
-                    }`}
-                  >
-                    <span>
-                      {isCodOrder
-                        ? "PAYABLE ON DELIVERY"
-                        : isPendingVerificationOrder
-                        ? "DUE (PENDING VERIFICATION)"
-                        : "TOTAL PAID"}
-                    </span>
-                    <span
-                      className={`font-mono ${
-                        isCodOrder || isPendingVerificationOrder ? "text-amber-400" : "text-emerald-500"
+                {(() => {
+                  const receiptBreakdown = calculateInvoiceBreakdown(createdOrder, 5);
+                  return (
+                    <div
+                      className={`border-t pt-2.5 space-y-1.5 text-[11px] tabular-nums ${
+                        isDark ? "border-zinc-800" : "border-zinc-200"
                       }`}
                     >
-                      {currencySymbol}
-                      {createdOrder.totalAmount.toLocaleString()}
-                    </span>
-                  </div>
-                </div>
+                      <div className="flex justify-between text-zinc-400">
+                        <span>Subtotal</span>
+                        <span>
+                          {formatIndianCurrency(receiptBreakdown.itemsSubtotal, currencySymbol)}
+                        </span>
+                      </div>
+                      <div className="flex justify-between text-zinc-400">
+                        <span>Delivery Charges</span>
+                        <span>
+                          {receiptBreakdown.deliveryFee > 0
+                            ? formatIndianCurrency(receiptBreakdown.deliveryFee, currencySymbol)
+                            : "Free"}
+                        </span>
+                      </div>
+                      {receiptBreakdown.gstRatePercent > 0 && (
+                        <div className="flex justify-between text-zinc-500 text-[10px]">
+                          <span>GST ({receiptBreakdown.gstRatePercent}% Included)</span>
+                          <span>
+                            {formatIndianCurrency(
+                              receiptBreakdown.gstIncludedAmount,
+                              currencySymbol
+                            )}
+                          </span>
+                        </div>
+                      )}
+                      <div
+                        className={`flex justify-between text-sm font-bold pt-2 border-t border-dashed ${
+                          isDark ? "border-zinc-800 text-white" : "border-zinc-200 text-zinc-950"
+                        }`}
+                      >
+                        <span>
+                          {isCodOrder
+                            ? "PAYABLE ON DELIVERY"
+                            : isPendingVerificationOrder
+                            ? "DUE (PENDING VERIFICATION)"
+                            : "TOTAL PAID"}
+                        </span>
+                        <span
+                          className={`font-mono ${
+                            isCodOrder || isPendingVerificationOrder
+                              ? "text-amber-400"
+                              : "text-emerald-500"
+                          }`}
+                        >
+                          {formatIndianCurrency(receiptBreakdown.grandTotal, currencySymbol)}
+                        </span>
+                      </div>
+                    </div>
+                  );
+                })()}
               </div>
 
               {/* Store Owner Alert Card */}

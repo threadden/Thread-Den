@@ -192,7 +192,7 @@ export interface Order {
   createdAt: string;
   paymentMethod?: string;
   paymentChannel?: "cod" | "upi" | "card";
-  paymentStatus?: "unpaid" | "paid";
+  paymentStatus?: "unpaid" | "paid" | "failed";
   transactionId?: string;
   billNumber?: string;
   razorpayOrderId?: string;

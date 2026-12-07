@@ -5,7 +5,8 @@ import {
   CheckCircle, Clock, XCircle, AlertCircle, RefreshCw, Download
 } from "lucide-react";
 import { Order } from "../types";
-import { downloadOrderPDF } from "../utils/generateOrderPDF";
+import { downloadOrderPDF, preloadInvoiceAssets } from "../utils/generateOrderPDF";
+import { getAuthHeaders } from "../dbClient";
 
 interface OrderHistoryProps {
   orders: Order[];
@@ -464,7 +465,41 @@ export default function OrderHistory({ orders, currencySymbol, theme }: OrderHis
                                   <div className="flex items-center gap-2">
                                     <button
                                       type="button"
-                                      onClick={() => downloadOrderPDF(order, { currencySymbol })}
+                                      onClick={async () => {
+                                        try {
+                                          const resp = await fetch("/api/bills/pdf", {
+                                            method: "POST",
+                                            credentials: "include",
+                                            headers: {
+                                              "Content-Type": "application/json",
+                                              ...getAuthHeaders("admin"),
+                                            },
+                                            body: JSON.stringify({
+                                              orderId: order.id,
+                                              currencySymbol,
+                                              brandName: "THREAD DEN",
+                                              download: true,
+                                            }),
+                                          });
+                                          if (!resp.ok) {
+                                            throw new Error(`Server PDF returned ${resp.status}`);
+                                          }
+                                          const blob = await resp.blob();
+                                          const url = URL.createObjectURL(blob);
+                                          const a = document.createElement("a");
+                                          a.href = url;
+                                          a.download = `THREAD_DEN_Invoice_${
+                                            order.billNumber || order.id
+                                          }.pdf`;
+                                          document.body.appendChild(a);
+                                          a.click();
+                                          document.body.removeChild(a);
+                                          setTimeout(() => URL.revokeObjectURL(url), 1500);
+                                        } catch {
+                                          await preloadInvoiceAssets();
+                                          downloadOrderPDF(order, { currencySymbol });
+                                        }
+                                      }}
                                       className="py-2 px-3.5 bg-emerald-600 hover:bg-emerald-700 text-white font-display font-semibold text-xs rounded-xl flex items-center justify-center gap-1.5 transition-all shadow-3xs cursor-pointer"
                                     >
                                       <Download className="w-3.5 h-3.5" />

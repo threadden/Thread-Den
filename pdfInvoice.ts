@@ -13,6 +13,14 @@ import {
   resolveGuestTokenFromRequest,
   SessionSecretMissingError,
 } from "./pgDb";
+import {
+  calculateInvoiceBreakdown,
+  formatIndianCurrency,
+  formatInvoiceDateTime,
+  resolveInvoicePaymentState,
+  sanitizeGatewayReference,
+  type InvoiceBusinessConfig,
+} from "./src/utils/invoiceCalculations";
 
 export interface PdfOrderItem {
   productId: string;
@@ -36,7 +44,7 @@ export interface PdfOrderPayload {
   createdAt: string;
   paymentMethod?: string;
   paymentChannel?: "cod" | "upi" | "card";
-  paymentStatus?: "unpaid" | "paid";
+  paymentStatus?: "unpaid" | "paid" | "failed";
   transactionId?: string;
   billNumber?: string;
   razorpayOrderId?: string;
@@ -150,9 +158,66 @@ function isValidBillToken(billNumber: string, token: string): boolean {
   return expBuf.length === actBuf.length && crypto.timingSafeEqual(expBuf, actBuf);
 }
 
-function formatPdfAmount(amount: number, currencySymbol = "₹"): string {
-  const prefix = currencySymbol === "₹" ? "Rs. " : `${currencySymbol} `;
-  return `${prefix}${Number(amount || 0).toLocaleString("en-IN")}`;
+export function getConfiguredBusinessConfig(): InvoiceBusinessConfig {
+  const rawGst = process.env.GST_RATE_PERCENT?.trim();
+  let gstRatePercent = 5;
+  if (rawGst !== undefined && rawGst !== "") {
+    const parsed = Number(rawGst);
+    if (Number.isFinite(parsed) && parsed >= 0 && parsed <= 28) {
+      gstRatePercent = parsed;
+    }
+  }
+  const gstin = process.env.MERCHANT_GSTIN?.trim() || undefined;
+  const businessAddress = process.env.MERCHANT_BUSINESS_ADDRESS?.trim() || undefined;
+  return {
+    gstRatePercent,
+    gstin,
+    businessAddress,
+  };
+}
+
+function resolveAssetPath(candidates: string[]): string | null {
+  for (const relOrAbs of candidates) {
+    const abs = path.isAbsolute(relOrAbs)
+      ? relOrAbs
+      : path.resolve(process.cwd(), relOrAbs);
+    try {
+      if (fs.existsSync(abs) && fs.statSync(abs).isFile()) {
+        return abs;
+      }
+    } catch {
+      // Try next path
+    }
+  }
+  return null;
+}
+
+function resolveUnicodeFonts(): { regular: string | null; bold: string | null } {
+  const regular = resolveAssetPath([
+    "assets/fonts/DejaVuSans.ttf",
+    "public/assets/fonts/DejaVuSans.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+  ]);
+  const bold = resolveAssetPath([
+    "assets/fonts/DejaVuSans-Bold.ttf",
+    "public/assets/fonts/DejaVuSans-Bold.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+  ]);
+  return { regular, bold };
+}
+
+function resolveLogoAssets(): { whiteOnDark: string | null; darkOnLight: string | null } {
+  const whiteOnDark = resolveAssetPath([
+    "public/assets/aistudio/logo_monogram_white.png",
+    "public/assets/aistudio/logo_white.png",
+    "thread-den-ai-stylist/public/assets/aistudio/logo_monogram_white.png",
+  ]);
+  const darkOnLight = resolveAssetPath([
+    "public/assets/aistudio/logo_monogram_dark.png",
+    "public/assets/aistudio/logo_transparent.png",
+    "thread-den-ai-stylist/public/assets/aistudio/logo_monogram_dark.png",
+  ]);
+  return { whiteOnDark, darkOnLight };
 }
 
 export function createBillAccessToken(billNumber: string): string {
@@ -190,13 +255,31 @@ export async function generateInvoicePdfBuffer(
 ): Promise<Buffer> {
   return new Promise((resolve, reject) => {
     try {
+      const biz = getConfiguredBusinessConfig();
+      const paymentState = resolveInvoicePaymentState(order);
+      const breakdown = calculateInvoiceBreakdown(order, biz.gstRatePercent);
+      const billNo = order.billNumber || `BILL-${order.id}`;
+      const cleanBrand = (brandName || "THREAD DEN").trim().toUpperCase();
+      const invoiceDateLabel = formatInvoiceDateTime(order.createdAt);
+      const confirmedDateLabel = order.gatewayConfirmedAt
+        ? formatInvoiceDateTime(order.gatewayConfirmedAt)
+        : undefined;
+      const gatewayRef = sanitizeGatewayReference(order);
+
+      const fonts = resolveUnicodeFonts();
+      const hasUnicodeFont = Boolean(fonts.regular && fonts.bold);
+      const effectiveCurrency =
+        currencySymbol === "₹" && !hasUnicodeFont ? "Rs. " : currencySymbol;
+      const fmtMoney = (amt: number) => formatIndianCurrency(amt, effectiveCurrency);
+
       const doc = new PDFDocument({
         size: "A4",
-        margin: 44,
+        margins: { top: 28, bottom: 18, left: 36, right: 36 },
+        bufferPages: true,
         info: {
-          Title: `${brandName} Invoice ${order.billNumber || order.id}`,
-          Author: brandName,
-          Subject: `Tax Invoice & Razorpay Payment Receipt for Order ${order.id}`,
+          Title: `${cleanBrand} Invoice ${billNo}`,
+          Author: cleanBrand,
+          Subject: `${paymentState.documentTitle} for Order ${order.id}`,
         },
       });
 
@@ -205,373 +288,665 @@ export async function generateInvoicePdfBuffer(
       doc.on("end", () => resolve(Buffer.concat(chunks)));
       doc.on("error", (err: Error) => reject(err));
 
-      const isCod = order.paymentChannel === "cod";
-      const isPendingVerification = !isCod && order.paymentStatus !== "paid";
-      const isUnpaid = isCod || isPendingVerification;
-      const billNo = order.billNumber || `BILL-${order.id}`;
-      const deliveryFee = order.deliveryMethod === "delivery" ? 100 : 0;
-      const subtotal = Math.max(0, Number(order.totalAmount || 0) - deliveryFee);
-      const gstIncluded = Math.round(Number(order.totalAmount || 0) * 0.0476);
+      const REGULAR_FONT = hasUnicodeFont ? "TDRegular" : "Helvetica";
+      const BOLD_FONT = hasUnicodeFont ? "TDBold" : "Helvetica-Bold";
+      if (hasUnicodeFont && fonts.regular && fonts.bold) {
+        doc.registerFont("TDRegular", fonts.regular);
+        doc.registerFont("TDBold", fonts.bold);
+      }
 
-      const pageWidth = doc.page.width - doc.page.margins.left - doc.page.margins.right;
+      const logos = resolveLogoAssets();
       const left = doc.page.margins.left;
+      const pageWidth = doc.page.width - doc.page.margins.left - doc.page.margins.right;
+      const footerTopY = doc.page.height - 66;
+      const safeContentBottomY = footerTopY - 14;
 
-      // Top Brand Header Banner
-      doc.roundedRect(left, 36, pageWidth, 86, 10).fill("#09090b");
+      // =========================================================================
+      // 1. BLACK BRAND HEADER BANNER (with actual white-on-black logo asset)
+      // =========================================================================
+      const headerTop = 30;
+      const headerH = 84;
+      doc.roundedRect(left, headerTop, pageWidth, headerH, 6).fill("#000000");
+
+      let textStartX = left + 18;
+      if (logos.whiteOnDark) {
+        // logo_monogram_white.png is 1254x920 (ratio 1.363:1)
+        const logoW = 82;
+        const logoH = Math.round(logoW * (920 / 1254) * 100) / 100;
+        const logoY = headerTop + (headerH - logoH) / 2;
+        doc.image(logos.whiteOnDark, left + 14, logoY, {
+          width: logoW,
+          height: logoH,
+        });
+        textStartX = left + 108;
+      }
+
       doc
         .fillColor("#ffffff")
-        .font("Helvetica-Bold")
-        .fontSize(20)
-        .text(brandName.toUpperCase(), left + 20, 52, { width: 280 });
+        .font(BOLD_FONT)
+        .fontSize(17)
+        .text(cleanBrand, textStartX, headerTop + 21, { width: 190 });
       doc
         .fillColor("#a1a1aa")
-        .font("Helvetica")
-        .fontSize(9.5)
-        .text("OFFICIAL TAX INVOICE & PAYMENT RECEIPT", left + 20, 77, { width: 300 });
-      doc
-        .fillColor(isUnpaid ? "#fbbf24" : "#34d399")
-        .font("Helvetica-Bold")
-        .fontSize(9)
-        .text(
-          isCod
-            ? "CASH ON DELIVERY — PAY AT DOORSTEP"
-            : isPendingVerification
-            ? "PAYMENT PENDING VERIFICATION — UNPAID"
-            : "RAZORPAY GATEWAY CONFIRMED • PAID",
-          left + 20,
-          94,
-          { width: 320 }
-        );
+        .font(REGULAR_FONT)
+        .fontSize(8.5)
+        .text("WEAR YOUR STORY", textStartX, headerTop + 44, {
+          width: 190,
+          characterSpacing: 1.4,
+        });
 
-      // Right side Bill No in Banner
+      if (biz.gstin) {
+        doc
+          .fillColor("#71717a")
+          .font(REGULAR_FONT)
+          .fontSize(7.5)
+          .text(`GSTIN: ${biz.gstin}`, textStartX, headerTop + 60, { width: 200 });
+      }
+
+      // Right-aligned Invoice Metadata Block (measured height so lines never overlap)
+      const metaW = 242;
+      const metaX = left + pageWidth - metaW - 16;
+      doc.font(BOLD_FONT).fontSize(10);
+      const docTitleH = doc.heightOfString(paymentState.documentTitle, { width: metaW });
+      const titleY = headerTop + 14;
       doc
-        .fillColor("#a1a1aa")
-        .font("Helvetica")
-        .fontSize(8)
-        .text("INVOICE / BILL NO", left + pageWidth - 190, 52, {
-          width: 170,
+        .fillColor("#ffffff")
+        .text(paymentState.documentTitle, metaX, titleY, {
+          width: metaW,
           align: "right",
         });
+
+      const billNoY = titleY + docTitleH + 4;
       doc
-        .fillColor("#ffffff")
-        .font("Helvetica-Bold")
-        .fontSize(11.5)
-        .text(billNo, left + pageWidth - 220, 65, {
-          width: 200,
+        .fillColor("#e4e4e7")
+        .font(BOLD_FONT)
+        .fontSize(9.5)
+        .text(billNo, metaX, billNoY, {
+          width: metaW,
           align: "right",
         });
       doc
         .fillColor("#d4d4d8")
-        .font("Helvetica")
-        .fontSize(8.5)
-        .text(`Order ID: ${order.id}`, left + pageWidth - 220, 82, {
-          width: 200,
+        .font(REGULAR_FONT)
+        .fontSize(8.2)
+        .text(`Order ID: ${order.id}`, metaX, billNoY + 14, {
+          width: metaW,
           align: "right",
         });
       doc
         .fillColor("#a1a1aa")
-        .font("Helvetica")
-        .fontSize(8)
-        .text(`Date: ${order.createdAt}`, left + pageWidth - 220, 96, {
-          width: 200,
+        .font(REGULAR_FONT)
+        .fontSize(7.8)
+        .text(invoiceDateLabel, metaX, billNoY + 27, {
+          width: metaW,
           align: "right",
         });
 
-      // Metadata & Customer Two-Column Box
-      let y = 138;
-      const colGap = 14;
-      const colW = (pageWidth - colGap) / 2;
+      // =========================================================================
+      // 2. PAYMENT STATUS BAR (PAID / PENDING / FAILED)
+      // =========================================================================
+      let y = headerTop + headerH + 10;
+      const statusBarH = 26;
+      const statusPalette = paymentState.isPaid
+        ? {
+            bg: "#ecfdf5",
+            border: "#a7f3d0",
+            text: "#065f46",
+            badgeBg: "#047857",
+            badgeText: "#ffffff",
+            leftPrefix: hasUnicodeFont ? "✓ " : "",
+          }
+        : paymentState.isFailed
+        ? {
+            bg: "#fef2f2",
+            border: "#fecaca",
+            text: "#991b1b",
+            badgeBg: "#b91c1c",
+            badgeText: "#ffffff",
+            leftPrefix: "× ",
+          }
+        : {
+            bg: "#fffbeb",
+            border: "#fde68a",
+            text: "#92400e",
+            badgeBg: "#b45309",
+            badgeText: "#ffffff",
+            leftPrefix: "• ",
+          };
 
-      doc.roundedRect(left, y, colW, 118, 8).fillAndStroke("#fafafa", "#e4e4e7");
-      doc.roundedRect(left + colW + colGap, y, colW, 118, 8).fillAndStroke("#fafafa", "#e4e4e7");
+      doc
+        .roundedRect(left, y, pageWidth, statusBarH, 5)
+        .fillAndStroke(statusPalette.bg, statusPalette.border);
 
-      // Left Column: Registered Customer Details
       doc
-        .fillColor("#71717a")
-        .font("Helvetica-Bold")
-        .fontSize(8)
-        .text("BILLED TO (REGISTERED CUSTOMER)", left + 14, y + 12);
-      doc
-        .fillColor("#18181b")
-        .font("Helvetica-Bold")
-        .fontSize(11)
-        .text(order.customerName || "Valued Customer", left + 14, y + 27, {
-          width: colW - 28,
-        });
-      doc
-        .fillColor("#3f3f46")
-        .font("Helvetica")
-        .fontSize(9)
-        .text(`Mobile: ${order.customerPhone || "N/A"}`, left + 14, y + 45, {
-          width: colW - 28,
-        })
-        .text(`Email: ${order.customerEmail || "Not provided"}`, left + 14, y + 59, {
-          width: colW - 28,
-        })
-        .text(
-          `Logistics: ${
-            order.deliveryMethod === "delivery" ? "Hand Delivery" : "Studio Pick-up"
-          }`,
-          left + 14,
-          y + 73,
-          { width: colW - 28 }
-        );
-      if (order.customerAddress) {
-        doc
-          .fontSize(8.5)
-          .fillColor("#52525b")
-          .text(`Address: ${order.customerAddress}`, left + 14, y + 87, {
-            width: colW - 28,
-            height: 26,
-            ellipsis: true,
-          });
-      }
-
-      // Right Column: Razorpay / Payment Gateway Confirmation
-      const rx = left + colW + colGap + 14;
-      doc
-        .fillColor("#71717a")
-        .font("Helvetica-Bold")
-        .fontSize(8)
-        .text("PAYMENT & GATEWAY CONFIRMATION", rx, y + 12);
-      doc
-        .fillColor("#18181b")
-        .font("Helvetica-Bold")
-        .fontSize(10)
-        .text(
-          order.paymentMethod ||
-            (isCod ? "Cash on Delivery (COD)" : isPendingVerification ? "UPI Pending Verification" : "Razorpay Gateway"),
-          rx,
-          y + 27,
-          { width: colW - 28 }
-        );
-      doc
-        .fillColor("#3f3f46")
-        .font("Helvetica")
+        .fillColor(statusPalette.text)
+        .font(BOLD_FONT)
         .fontSize(8.5)
         .text(
-          `Payment Status: ${
-            isCod
-              ? "PAY ON DELIVERY (COD)"
-              : isPendingVerification
-              ? "PENDING VERIFICATION (UNPAID)"
-              : "CONFIRMED & PAID"
-          }`,
-          rx,
-          y + 45,
-          { width: colW - 28 }
-        )
-        .text(
-          `Razorpay Pay ID: ${order.razorpayPaymentId || order.transactionId || "N/A"}`,
-          rx,
-          y + 59,
-          { width: colW - 28 }
-        )
-        .text(
-          `Razorpay Order ID: ${order.razorpayOrderId || "N/A"}`,
-          rx,
-          y + 73,
-          { width: colW - 28 }
+          `${statusPalette.leftPrefix}${paymentState.bannerTitle}`,
+          left + 12,
+          y + 8.5,
+          { width: 250 }
         );
-      if (order.razorpayMeUrl) {
-        doc
-          .fillColor("#047857")
-          .font("Helvetica-Bold")
-          .fontSize(8.5)
-          .text(`Gateway: ${order.razorpayMeUrl}`, rx, y + 88, {
-            width: colW - 28,
-          });
-      }
-      if (order.gatewayConfirmedAt) {
-        doc
-          .fillColor("#52525b")
-          .font("Helvetica")
-          .fontSize(7.5)
-          .text(`Confirmed At: ${order.gatewayConfirmedAt}`, rx, y + 101, {
-            width: colW - 28,
-          });
-      }
 
-      // Line Items Table Header
-      y = 276;
+      const badgeW = 54;
+      const badgeX = left + pageWidth - badgeW - 10;
+      doc.roundedRect(badgeX, y + 5, badgeW, 16, 3).fill(statusPalette.badgeBg);
       doc
-        .fillColor("#18181b")
-        .font("Helvetica-Bold")
-        .fontSize(10)
-        .text("PURCHASED ITEMS", left, y);
-
-      y += 18;
-      doc.roundedRect(left, y, pageWidth, 24, 4).fill("#18181b");
-      doc.fillColor("#ffffff").font("Helvetica-Bold").fontSize(8.5);
-      doc.text("#", left + 10, y + 8, { width: 22 });
-      doc.text("ARTICLE / VARIANT", left + 34, y + 8, { width: 245 });
-      doc.text("QTY", left + 290, y + 8, { width: 40, align: "center" });
-      doc.text("RATE", left + 340, y + 8, { width: 75, align: "right" });
-      doc.text("TOTAL", left + 425, y + 8, { width: pageWidth - 435, align: "right" });
-
-      y += 28;
-      const items = Array.isArray(order.items) ? order.items : [];
-      items.forEach((item, index) => {
-        if (y > 680) {
-          doc.addPage();
-          y = 50;
-        }
-
-        const rowH = 34;
-        if (index % 2 === 1) {
-          doc.rect(left, y - 4, pageWidth, rowH).fill("#fafafa");
-        }
-
-        doc.fillColor("#52525b").font("Helvetica").fontSize(9);
-        doc.text(String(index + 1), left + 10, y + 4, { width: 22 });
-
-        doc.fillColor("#18181b").font("Helvetica-Bold").fontSize(9.5);
-        doc.text(item.productName, left + 34, y + 1, { width: 245, ellipsis: true });
-
-        doc.fillColor("#71717a").font("Helvetica").fontSize(8);
-        doc.text(`Size: ${item.size}  |  Color: ${item.color}`, left + 34, y + 14, {
-          width: 245,
-        });
-
-        doc.fillColor("#18181b").font("Helvetica").fontSize(9);
-        doc.text(String(item.quantity), left + 290, y + 6, {
-          width: 40,
+        .fillColor(statusPalette.badgeText)
+        .font(BOLD_FONT)
+        .fontSize(7.5)
+        .text(paymentState.badgeText, badgeX, y + 9, {
+          width: badgeW,
           align: "center",
         });
-        doc.text(formatPdfAmount(item.price, currencySymbol), left + 340, y + 6, {
-          width: 75,
+
+      doc
+        .fillColor(statusPalette.text)
+        .font(REGULAR_FONT)
+        .fontSize(8)
+        .text(paymentState.bannerSubtitle, left + 235, y + 9, {
+          width: badgeX - (left + 235) - 10,
           align: "right",
         });
-        doc.font("Helvetica-Bold");
-        doc.text(
-          formatPdfAmount(item.price * item.quantity, currencySymbol),
-          left + 425,
-          y + 6,
-          { width: pageWidth - 435, align: "right" }
-        );
+
+      // =========================================================================
+      // 3. CUSTOMER & PAYMENT DETAILS (Dynamic Auto-Height Two-Column Section)
+      // =========================================================================
+      y += statusBarH + 12;
+      const colGap = 14;
+      const colW = (pageWidth - colGap) / 2;
+      const innerPad = 14;
+      const innerW = colW - innerPad * 2;
+
+      const customerLines: Array<{ text: string; font: string; size: number; color: string; gapAfter: number }> = [
+        {
+          text: order.customerName || "Valued Customer",
+          font: BOLD_FONT,
+          size: 10,
+          color: "#09090b",
+          gapAfter: 4,
+        },
+        {
+          text: `Mobile: ${order.customerPhone || "N/A"}`,
+          font: REGULAR_FONT,
+          size: 8.5,
+          color: "#3f3f46",
+          gapAfter: 2.5,
+        },
+        {
+          text: `Email: ${order.customerEmail || "Not provided"}`,
+          font: REGULAR_FONT,
+          size: 8.5,
+          color: "#3f3f46",
+          gapAfter: 2.5,
+        },
+        {
+          text: `Delivery: ${order.deliveryMethod === "delivery" ? "Hand Delivery" : "Studio Pick-up"}`,
+          font: REGULAR_FONT,
+          size: 8.5,
+          color: "#3f3f46",
+          gapAfter: 2.5,
+        },
+      ];
+      if (order.customerAddress) {
+        customerLines.push({
+          text: `Address: ${order.customerAddress}`,
+          font: REGULAR_FONT,
+          size: 8.5,
+          color: "#52525b",
+          gapAfter: 2,
+        });
+      }
+
+      const defaultPaymentMethod = paymentState.isCod
+        ? "Cash on Delivery (COD)"
+        : paymentState.isFailed
+        ? "Online Payment (Failed)"
+        : paymentState.isPending
+        ? "UPI / Online (Pending Verification)"
+        : "Razorpay Gateway";
+
+      const paymentLines: Array<{ text: string; font: string; size: number; color: string; gapAfter: number }> = [
+        {
+          text: order.paymentMethod || defaultPaymentMethod,
+          font: BOLD_FONT,
+          size: 10,
+          color: "#09090b",
+          gapAfter: 4,
+        },
+        {
+          text: `Status: ${paymentState.badgeText}${
+            paymentState.isPending ? " — Payment Pending" : paymentState.isFailed ? " — Payment Failed" : " — Confirmed"
+          }`,
+          font: BOLD_FONT,
+          size: 8.3,
+          color: statusPalette.text,
+          gapAfter: 2.5,
+        },
+      ];
+      if (order.razorpayPaymentId) {
+        paymentLines.push({
+          text: `Razorpay Payment ID: ${order.razorpayPaymentId}`,
+          font: REGULAR_FONT,
+          size: 8.3,
+          color: "#3f3f46",
+          gapAfter: 2.5,
+        });
+      } else if (order.transactionId && !/^[a-f0-9]{40,}$/i.test(order.transactionId)) {
+        paymentLines.push({
+          text: `Transaction Ref: ${order.transactionId}`,
+          font: REGULAR_FONT,
+          size: 8.3,
+          color: "#3f3f46",
+          gapAfter: 2.5,
+        });
+      }
+      if (order.razorpayOrderId) {
+        paymentLines.push({
+          text: `Razorpay Order ID: ${order.razorpayOrderId}`,
+          font: REGULAR_FONT,
+          size: 8.3,
+          color: "#3f3f46",
+          gapAfter: 2.5,
+        });
+      }
+      if (gatewayRef) {
+        paymentLines.push({
+          text: `Gateway Ref: ${gatewayRef}`,
+          font: REGULAR_FONT,
+          size: 8.3,
+          color: "#047857",
+          gapAfter: 2.5,
+        });
+      }
+      if (paymentState.isPaid && confirmedDateLabel) {
+        paymentLines.push({
+          text: `Confirmed: ${confirmedDateLabel}`,
+          font: REGULAR_FONT,
+          size: 8,
+          color: "#52525b",
+          gapAfter: 2,
+        });
+      }
+
+      const measureColumnHeight = (lines: typeof customerLines) => {
+        let total = 29; // header offset
+        for (const line of lines) {
+          doc.font(line.font).fontSize(line.size);
+          total += doc.heightOfString(line.text, { width: innerW }) + line.gapAfter;
+        }
+        return total + 10;
+      };
+
+      const cardsH = Math.max(
+        108,
+        measureColumnHeight(customerLines),
+        measureColumnHeight(paymentLines)
+      );
+
+      // Draw card frames
+      doc.roundedRect(left, y, colW, cardsH, 6).fillAndStroke("#fafafa", "#e4e4e7");
+      const rightCardX = left + colW + colGap;
+      doc.roundedRect(rightCardX, y, colW, cardsH, 6).fillAndStroke("#fafafa", "#e4e4e7");
+
+      const renderInfoCard = (
+        title: string,
+        lines: typeof customerLines,
+        cardX: number
+      ) => {
+        doc
+          .fillColor("#71717a")
+          .font(BOLD_FONT)
+          .fontSize(8)
+          .text(title, cardX + innerPad, y + 12, {
+            width: innerW,
+            characterSpacing: 0.6,
+          });
+        let cy = y + 28;
+        for (const line of lines) {
+          doc.fillColor(line.color).font(line.font).fontSize(line.size);
+          const h = doc.heightOfString(line.text, { width: innerW });
+          doc.text(line.text, cardX + innerPad, cy, { width: innerW });
+          cy += h + line.gapAfter;
+        }
+      };
+
+      renderInfoCard("BILLED TO", customerLines, left);
+      renderInfoCard("PAYMENT DETAILS", paymentLines, rightCardX);
+
+      y += cardsH + 18;
+
+      // =========================================================================
+      // 4. ORDER SUMMARY TABLE (Multi-page with Repeated Black Table Header)
+      // =========================================================================
+      const colItemX = left + 12;
+      const colItemW = 195;
+      const colDetX = left + 215;
+      const colDetW = 122;
+      const colQtyX = left + 341;
+      const colQtyW = 34;
+      const colRateX = left + 379;
+      const colRateW = 68;
+      const colAmtX = left + 451;
+      const colAmtW = 60;
+
+      const drawContinuationHeader = () => {
+        const contH = 38;
+        doc.roundedRect(left, 30, pageWidth, contH, 5).fill("#000000");
+        doc
+          .fillColor("#ffffff")
+          .font(BOLD_FONT)
+          .fontSize(11)
+          .text(cleanBrand, left + 14, 42, { width: 180 });
+        doc
+          .fillColor("#a1a1aa")
+          .font(REGULAR_FONT)
+          .fontSize(8)
+          .text(`${billNo}  •  Order ${order.id}`, left + 200, 44, {
+            width: pageWidth - 214,
+            align: "right",
+          });
+        return 30 + contH + 16;
+      };
+
+      const drawItemsTableHeader = (topY: number, continuation = false) => {
+        doc
+          .fillColor("#52525b")
+          .font(BOLD_FONT)
+          .fontSize(8.5)
+          .text(continuation ? "ORDER SUMMARY (CONTINUED)" : "ORDER SUMMARY", left, topY, {
+            characterSpacing: 0.6,
+          });
+        const barY = topY + 14;
+        doc.roundedRect(left, barY, pageWidth, 24, 4).fill("#09090b");
+        doc.fillColor("#ffffff").font(BOLD_FONT).fontSize(7.8);
+        doc.text("ITEM", colItemX, barY + 8, { width: colItemW });
+        doc.text("DETAILS", colDetX, barY + 8, { width: colDetW });
+        doc.text("QTY", colQtyX, barY + 8, { width: colQtyW, align: "center" });
+        doc.text("UNIT PRICE", colRateX, barY + 8, { width: colRateW, align: "right" });
+        doc.text("AMOUNT", colAmtX, barY + 8, { width: colAmtW, align: "right" });
+        return barY + 28;
+      };
+
+      y = drawItemsTableHeader(y, false);
+
+      const items = Array.isArray(order.items) ? order.items : [];
+      items.forEach((item, index) => {
+        const itemName = String(item.productName || "Article");
+        const detailsText = `Size: ${item.size || "Free Size"}\nColour: ${
+          item.color || "Standard"
+        }`;
+
+        doc.font(BOLD_FONT).fontSize(9);
+        const nameH = doc.heightOfString(itemName, { width: colItemW });
+        doc.font(REGULAR_FONT).fontSize(8);
+        const detailsH = doc.heightOfString(detailsText, { width: colDetW });
+        const rowH = Math.max(36, Math.max(nameH, detailsH) + 14);
+
+        if (y + rowH > safeContentBottomY) {
+          doc.addPage();
+          y = drawContinuationHeader();
+          y = drawItemsTableHeader(y, true);
+        }
+
+        if (index % 2 === 1) {
+          doc.rect(left, y - 3, pageWidth, rowH).fill("#fafafa");
+        }
 
         doc
-          .moveTo(left, y + rowH - 4)
-          .lineTo(left + pageWidth, y + rowH - 4)
-          .strokeColor("#f4f4f5")
-          .lineWidth(1)
+          .fillColor("#09090b")
+          .font(BOLD_FONT)
+          .fontSize(9)
+          .text(itemName, colItemX, y + 4, { width: colItemW });
+
+        doc
+          .fillColor("#52525b")
+          .font(REGULAR_FONT)
+          .fontSize(8)
+          .text(detailsText, colDetX, y + 3, { width: colDetW });
+
+        doc
+          .fillColor("#18181b")
+          .font(REGULAR_FONT)
+          .fontSize(9)
+          .text(String(item.quantity), colQtyX, y + 6, {
+            width: colQtyW,
+            align: "center",
+          });
+
+        doc
+          .fillColor("#18181b")
+          .font(REGULAR_FONT)
+          .fontSize(9)
+          .text(fmtMoney(item.price), colRateX, y + 6, {
+            width: colRateW,
+            align: "right",
+          });
+
+        doc
+          .fillColor("#09090b")
+          .font(BOLD_FONT)
+          .fontSize(9)
+          .text(fmtMoney(item.price * item.quantity), colAmtX, y + 6, {
+            width: colAmtW,
+            align: "right",
+          });
+
+        doc
+          .moveTo(left, y + rowH - 3)
+          .lineTo(left + pageWidth, y + rowH - 3)
+          .strokeColor("#e4e4e7")
+          .lineWidth(0.75)
           .stroke();
 
         y += rowH;
       });
 
-      // Totals Summary Box
-      if (y > 640) {
-        doc.addPage();
-        y = 50;
-      }
-
-      y += 14;
-      const summaryW = 240;
-      const summaryX = left + pageWidth - summaryW;
-      doc.roundedRect(summaryX, y, summaryW, 108, 8).fillAndStroke("#fafafa", "#e4e4e7");
-
-      const row = (label: string, val: string, offsetY: number, bold = false, accent = false) => {
-        doc
-          .fillColor(accent ? "#047857" : bold ? "#18181b" : "#52525b")
-          .font(bold ? "Helvetica-Bold" : "Helvetica")
-          .fontSize(bold ? 10.5 : 9)
-          .text(label, summaryX + 14, y + offsetY, { width: 120 });
-        doc
-          .fillColor(accent ? "#047857" : "#18181b")
-          .font(bold ? "Helvetica-Bold" : "Helvetica")
-          .fontSize(bold ? 11 : 9)
-          .text(val, summaryX + 120, y + offsetY, { width: summaryW - 134, align: "right" });
-      };
-
-      row("Subtotal", formatPdfAmount(subtotal, currencySymbol), 14);
-      row(
-        "Delivery Fee",
-        deliveryFee > 0 ? formatPdfAmount(deliveryFee, currencySymbol) : "Free",
-        33
-      );
-      row("GST (5% Included)", formatPdfAmount(gstIncluded, currencySymbol), 52);
-
-      doc
-        .moveTo(summaryX + 12, y + 71)
-        .lineTo(summaryX + summaryW - 12, y + 71)
-        .strokeColor("#d4d4d8")
-        .lineWidth(1)
-        .stroke();
-
-      row(
-        isCod ? "TOTAL COD DUE" : isPendingVerification ? "TOTAL DUE (UNVERIFIED)" : "TOTAL PAID",
-        formatPdfAmount(order.totalAmount, currencySymbol),
-        81,
-        true,
-        !isUnpaid
-      );
-
-      // Signature / Gateway Verification Strip on Left of Totals (only for verified paid orders)
-      if (!isUnpaid && (order.razorpaySignature || order.razorpayPaymentId)) {
-        doc
-          .roundedRect(left, y, pageWidth - summaryW - 16, 108, 8)
-          .fillAndStroke("#ecfdf5", "#a7f3d0");
-        doc
-          .fillColor("#065f46")
-          .font("Helvetica-Bold")
-          .fontSize(9)
-          .text("RAZORPAY GATEWAY VERIFICATION", left + 14, y + 14);
-        doc
-          .fillColor("#047857")
-          .font("Helvetica")
-          .fontSize(8)
-          .text(
-            `Payment ID: ${order.razorpayPaymentId || "N/A"}`,
-            left + 14,
-            y + 32,
-            { width: pageWidth - summaryW - 44 }
-          )
-          .text(
-            `Order ID: ${order.razorpayOrderId || "N/A"}`,
-            left + 14,
-            y + 46,
-            { width: pageWidth - summaryW - 44 }
-          )
-          .text(
-            `Gateway: ${order.razorpayMeUrl || "https://razorpay.me/@johnraj"}`,
-            left + 14,
-            y + 60,
-            { width: pageWidth - summaryW - 44 }
-          );
-        if (order.razorpaySignature) {
-          doc
-            .fontSize(7.5)
-            .text(
-              `HMAC Ref: ${order.razorpaySignature.slice(0, 32)}...`,
-              left + 14,
-              y + 76,
-              { width: pageWidth - summaryW - 44 }
-            );
+      // =========================================================================
+      // 5. PAYMENT CONFIRMATION BOX (LEFT) & TOTALS CARD (RIGHT)
+      // =========================================================================
+      const verificationLines: string[] = [];
+      if (paymentState.isPaid) {
+        verificationLines.push("Payment status: Confirmed & Paid");
+        if (order.razorpayPaymentId) {
+          verificationLines.push(`Payment ID: ${order.razorpayPaymentId}`);
         }
+        if (order.razorpayOrderId) {
+          verificationLines.push(`Razorpay Order ID: ${order.razorpayOrderId}`);
+        }
+        if (gatewayRef) {
+          verificationLines.push(`Gateway receipt: ${gatewayRef}`);
+        }
+        verificationLines.push("Keep this invoice for your records.");
+      } else if (paymentState.isFailed) {
+        verificationLines.push("Payment status: Payment Failed");
+        verificationLines.push("No payment was captured by the gateway.");
+        verificationLines.push("This summary is not a paid tax receipt.");
+        verificationLines.push(`Order Ref: ${order.id}`);
+      } else {
+        verificationLines.push(
+          paymentState.isCod
+            ? "Payment status: Pay on Delivery (COD)"
+            : "Payment status: Payment Pending Confirmation"
+        );
+        verificationLines.push(`Order ID: ${order.id}`);
+        verificationLines.push(`Bill Ref: ${billNo}`);
+        verificationLines.push("Receipt updates automatically once paid.");
       }
 
-      // Footer
-      const footerY = doc.page.height - 72;
-      doc
-        .moveTo(left, footerY)
-        .lineTo(left + pageWidth, footerY)
-        .strokeColor("#e4e4e7")
-        .lineWidth(1)
-        .stroke();
+      const totalsCardH = breakdown.gstRatePercent > 0 ? 124 : 106;
+      const bottomH = Math.max(totalsCardH, 42 + verificationLines.length * 14 + 14);
+
+      if (y + 18 + bottomH > safeContentBottomY) {
+        doc.addPage();
+        y = drawContinuationHeader();
+      } else {
+        y += 18;
+      }
+
+      const leftBoxW = 252;
+      const totalsW = pageWidth - leftBoxW - 14;
+      const totalsX = left + pageWidth - totalsW;
+
+      // Left Verification / Status Box (NEVER includes HMAC signature or secrets)
+      const boxColors = paymentState.isPaid
+        ? { bg: "#ecfdf5", border: "#a7f3d0", title: "#065f46", text: "#047857" }
+        : paymentState.isFailed
+        ? { bg: "#fef2f2", border: "#fecaca", title: "#991b1b", text: "#b91c1c" }
+        : { bg: "#fffbeb", border: "#fde68a", title: "#92400e", text: "#b45309" };
 
       doc
-        .fillColor("#71717a")
-        .font("Helvetica")
+        .roundedRect(left, y, leftBoxW, bottomH, 6)
+        .fillAndStroke(boxColors.bg, boxColors.border);
+
+      doc
+        .fillColor(boxColors.title)
+        .font(BOLD_FONT)
         .fontSize(8.5)
         .text(
-          `Thank you for shopping at ${brandName}! This is a computer-generated PDF invoice sent to ${
-            order.customerEmail || "your registered email"
-          } and ${order.customerPhone || "your registered WhatsApp mobile"}.`,
-          left,
-          footerY + 12,
-          { width: pageWidth, align: "center" }
+          paymentState.isPaid
+            ? "GATEWAY VERIFICATION"
+            : paymentState.isFailed
+            ? "PAYMENT FAILED"
+            : "PAYMENT PENDING",
+          left + 14,
+          y + 14,
+          { width: leftBoxW - 28, characterSpacing: 0.4 }
         );
+
+      let vy = y + 32;
+      for (let i = 0; i < verificationLines.length; i++) {
+        const isLastNote = i === verificationLines.length - 1;
+        doc
+          .fillColor(isLastNote ? boxColors.title : "#27272a")
+          .font(REGULAR_FONT)
+          .fontSize(8)
+          .text(verificationLines[i], left + 14, vy, { width: leftBoxW - 28 });
+        vy += doc.heightOfString(verificationLines[i], { width: leftBoxW - 28 }) + 4;
+      }
+
+      // Right Totals Summary Card
+      doc
+        .roundedRect(totalsX, y, totalsW, bottomH, 6)
+        .fillAndStroke("#fafafa", "#e4e4e7");
+
+      const drawSummaryRow = (
+        label: string,
+        value: string,
+        rowY: number,
+        opts?: { muted?: boolean }
+      ) => {
+        doc
+          .fillColor(opts?.muted ? "#71717a" : "#3f3f46")
+          .font(REGULAR_FONT)
+          .fontSize(opts?.muted ? 8 : 9)
+          .text(label, totalsX + 14, rowY, { width: 138 });
+        doc
+          .fillColor(opts?.muted ? "#52525b" : "#18181b")
+          .font(REGULAR_FONT)
+          .fontSize(opts?.muted ? 8.2 : 9)
+          .text(value, totalsX + 142, rowY, {
+            width: totalsW - 156,
+            align: "right",
+          });
+      };
+
+      drawSummaryRow("Subtotal", fmtMoney(breakdown.itemsSubtotal), y + 16);
+      drawSummaryRow(
+        "Delivery fee",
+        breakdown.deliveryFee > 0 ? fmtMoney(breakdown.deliveryFee) : "Free",
+        y + 36
+      );
+      if (breakdown.gstRatePercent > 0) {
+        drawSummaryRow(
+          `GST (${breakdown.gstRatePercent}% included)`,
+          fmtMoney(breakdown.gstIncludedAmount),
+          y + 56,
+          { muted: true }
+        );
+      }
+
+      const dividerY = y + (breakdown.gstRatePercent > 0 ? 78 : 60);
+      doc
+        .moveTo(totalsX + 14, dividerY)
+        .lineTo(totalsX + totalsW - 14, dividerY)
+        .strokeColor("#d4d4d8")
+        .lineWidth(0.9)
+        .stroke();
+
+      const totalRowY = dividerY + 13;
+      const totalAccentColor = paymentState.isPaid
+        ? "#047857"
+        : paymentState.isFailed
+        ? "#b91c1c"
+        : "#b45309";
+      doc
+        .fillColor(totalAccentColor)
+        .font(BOLD_FONT)
+        .fontSize(9)
+        .text(paymentState.totalLabel, totalsX + 14, totalRowY + 4, { width: 138 });
+      doc
+        .fillColor(totalAccentColor)
+        .font(BOLD_FONT)
+        .fontSize(15)
+        .text(fmtMoney(breakdown.grandTotal), totalsX + 142, totalRowY - 1, {
+          width: totalsW - 156,
+          align: "right",
+        });
+
+      // =========================================================================
+      // 6. CONSISTENT FOOTER ACROSS ALL PAGES (zero extra blank pages)
+      // =========================================================================
+      const range = doc.bufferedPageRange();
+      const totalPages = range.count;
+      for (let i = 0; i < totalPages; i++) {
+        doc.switchToPage(range.start + i);
+        doc
+          .moveTo(left, footerTopY)
+          .lineTo(left + pageWidth, footerTopY)
+          .strokeColor("#e4e4e7")
+          .lineWidth(0.75)
+          .stroke();
+
+        doc
+          .fillColor("#3f3f46")
+          .font(BOLD_FONT)
+          .fontSize(8.2)
+          .text(
+            "Thank you for choosing Thread Den. We appreciate your order.",
+            left,
+            footerTopY + 8,
+            { width: pageWidth, align: "center", lineBreak: false }
+          );
+
+        const secondLine = biz.businessAddress
+          ? `Registered Office: ${biz.businessAddress} • Please contact Thread Den for order or billing assistance.`
+          : "This is a computer-generated document. Please contact Thread Den for order or billing assistance.";
+
+        doc
+          .fillColor("#71717a")
+          .font(REGULAR_FONT)
+          .fontSize(7.2)
+          .text(secondLine, left, footerTopY + 20, {
+            width: pageWidth,
+            align: "center",
+            lineBreak: false,
+          });
+
+        const pageSuffix = totalPages > 1 ? `  •  Page ${i + 1} of ${totalPages}` : "";
+        const gstSuffix = biz.gstin ? `  •  GSTIN: ${biz.gstin}` : "";
+        doc
+          .fillColor("#71717a")
+          .font(REGULAR_FONT)
+          .fontSize(7.2)
+          .text(
+            `${cleanBrand} • WEAR YOUR STORY${gstSuffix}${pageSuffix}`,
+            left,
+            footerTopY + 31,
+            { width: pageWidth, align: "center", lineBreak: false }
+          );
+      }
 
       doc.end();
     } catch (err) {
@@ -600,7 +975,6 @@ export async function generateAndStorePdfBill(params: {
     currencySymbol = "₹",
     brandName = "THREAD DEN",
     baseUrl = "",
-    overrideBuffer,
     overrideFilename,
   } = params;
   const billNumber = (order.billNumber || `BILL-${order.id}`).replace(/[^a-zA-Z0-9._-]/g, "");
@@ -608,13 +982,9 @@ export async function generateAndStorePdfBill(params: {
   const filename = overrideFilename
     ? overrideFilename.replace(/[^a-zA-Z0-9._-]/g, "")
     : `${cleanBrand}_Invoice_${billNumber}.pdf`;
-  const hasValidClientPdf =
-    Boolean(overrideBuffer) &&
-    overrideBuffer!.length > 64 &&
-    overrideBuffer!.subarray(0, 5).toString("utf8") === "%PDF-";
-  const buffer = hasValidClientPdf
-    ? overrideBuffer!
-    : await generateInvoicePdfBuffer(order, currencySymbol, brandName);
+
+  // Always render the authoritative invoice directly from the canonical PostgreSQL order record
+  const buffer = await generateInvoicePdfBuffer(order, currencySymbol, brandName);
   const token = createBillAccessToken(billNumber);
   const filePath = path.join(BILLS_DIR, `${billNumber}.pdf`);
 
@@ -671,12 +1041,12 @@ export function registerBillPdfRoutes(app: express.Application) {
     try {
       const download = req.query.download === "1" || req.query.download === "true";
       const sampleOrder: PdfOrderPayload = {
-        id: "ORD-842190",
-        billNumber: "BILL-TD-2026-842190",
-        customerName: "Aarav Sharma",
-        customerPhone: "+91 98400 12345",
-        customerEmail: "aarav.sharma@example.com",
-        customerAddress: "42, Anna Salai, Teynampet, Chennai, Tamil Nadu - 600018",
+        id: "ORD-SAMPLE01",
+        billNumber: "BILL-TD-2026-SAMPLE01",
+        customerName: "Sample Customer",
+        customerPhone: "+91 98400 00000",
+        customerEmail: "customer@example.com",
+        customerAddress: "Sample Delivery Address, Chennai, Tamil Nadu",
         deliveryMethod: "delivery",
         items: [
           {
@@ -698,20 +1068,13 @@ export function registerBillPdfRoutes(app: express.Application) {
         ],
         totalAmount: 2898,
         status: "completed",
-        createdAt: new Date().toLocaleDateString("en-IN", {
-          day: "numeric",
-          month: "short",
-          year: "numeric",
-          hour: "2-digit",
-          minute: "2-digit",
-        }),
+        createdAt: new Date().toISOString(),
         paymentChannel: "upi",
-        paymentMethod: "Razorpay UPI (@johnraj)",
+        paymentMethod: "Razorpay UPI",
         paymentStatus: "paid",
-        transactionId: "pay_SampleRzp918273",
-        razorpayOrderId: "order_SampleRzp451200",
-        razorpayPaymentId: "pay_SampleRzp918273",
-        razorpaySignature: "sample_hmac_sha256_verified_8f31c9a04e2b",
+        transactionId: "pay_SamplePreview01",
+        razorpayOrderId: "order_SamplePreview01",
+        razorpayPaymentId: "pay_SamplePreview01",
         razorpayMeUrl: "https://razorpay.me/@johnraj",
         gatewayConfirmedAt: new Date().toISOString(),
       };
@@ -874,7 +1237,6 @@ export function registerBillPdfRoutes(app: express.Application) {
         billNumber: ordRow.bill_number || undefined,
         razorpayOrderId: ordRow.razorpay_order_id || undefined,
         razorpayPaymentId: ordRow.razorpay_payment_id || undefined,
-        razorpaySignature: ordRow.razorpay_signature || undefined,
         razorpayMeUrl: ordRow.razorpay_me_url || undefined,
         gatewayConfirmedAt: ordRow.gateway_confirmed_at || undefined,
       };

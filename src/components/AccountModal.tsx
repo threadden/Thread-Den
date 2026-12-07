@@ -42,7 +42,11 @@ import {
 import { motion, AnimatePresence } from "motion/react";
 import { UserProfile, SavedAddress, BankDetails, Order, Product } from "../types";
 import AuthModal from "./AuthModal";
-import { downloadOrderPDF, generateOrderPDF } from "../utils/generateOrderPDF";
+import {
+  downloadOrderPDF,
+  generateOrderPDF,
+  preloadInvoiceAssets,
+} from "../utils/generateOrderPDF";
 import { getAuthHeaders } from "../dbClient";
 
 interface AccountModalProps {
@@ -180,7 +184,7 @@ export default function AccountModal({
 ===================================================
 Order ID:        ${order.id}
 Date:            ${order.createdAt}
-Payment Status:  ${order.paymentStatus.toUpperCase()}
+Payment Status:  ${(order.paymentStatus || "unpaid").toUpperCase()}
 Payment Method:  ${order.paymentMethod || "Online Gateway"}
 Carrier:         ${order.carrier || "Delhivery Express"}
 Tracking #:      ${order.trackingNumber || `DEL-${order.id.replace("ORD-", "")}-IN`}
@@ -227,56 +231,66 @@ Thank you for shopping with Thread Den Streetwear!
       setSelectedOrderPdfUrl(null);
       return;
     }
-    try {
-      const artifact = generateOrderPDF(selectedOrderReceipt, {
-        brandName,
-        currencySymbol,
-      });
-      const blobUrl = URL.createObjectURL(artifact.blob);
-      setSelectedOrderPdfUrl(blobUrl);
-      return () => {
-        URL.revokeObjectURL(blobUrl);
-      };
-    } catch (err) {
-      console.warn("Unable to prebuild receipt PDF preview:", err);
-      setSelectedOrderPdfUrl(null);
-    }
+    let cancelled = false;
+    let activeBlobUrl: string | null = null;
+    (async () => {
+      try {
+        await preloadInvoiceAssets();
+        if (cancelled) return;
+        const artifact = generateOrderPDF(selectedOrderReceipt, {
+          brandName,
+          currencySymbol,
+        });
+        activeBlobUrl = URL.createObjectURL(artifact.blob);
+        setSelectedOrderPdfUrl(activeBlobUrl);
+      } catch (err) {
+        console.warn("Unable to prebuild receipt PDF preview:", err);
+        if (!cancelled) setSelectedOrderPdfUrl(null);
+      }
+    })();
+    return () => {
+      cancelled = true;
+      if (activeBlobUrl) {
+        URL.revokeObjectURL(activeBlobUrl);
+      }
+    };
   }, [selectedOrderReceipt, brandName, currencySymbol]);
 
   const handleDownloadOrderPdf = async (order: Order) => {
     try {
-      downloadOrderPDF(order, { brandName, currencySymbol });
-    } catch (err) {
-      console.warn("Client jsPDF fallback to server PDF endpoint:", err);
+      const resp = await fetch("/api/bills/pdf", {
+        method: "POST",
+        credentials: "include",
+        headers: {
+          "Content-Type": "application/json",
+          ...getAuthHeaders("customer"),
+        },
+        body: JSON.stringify({
+          orderId: order.id,
+          currencySymbol,
+          brandName,
+          download: true,
+        }),
+      });
+      if (!resp.ok) throw new Error(`Server PDF returned ${resp.status}`);
+      const blob = await resp.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `${brandName.replace(/[^a-zA-Z0-9]+/g, "_")}_Invoice_${
+        order.billNumber || order.id
+      }.pdf`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      setTimeout(() => URL.revokeObjectURL(url), 1500);
+    } catch (serverErr) {
+      console.warn("Falling back to local jsPDF invoice generation:", serverErr);
       try {
-        const resp = await fetch("/api/bills/pdf", {
-          method: "POST",
-          credentials: "include",
-          headers: {
-            "Content-Type": "application/json",
-            ...getAuthHeaders("customer"),
-          },
-          body: JSON.stringify({
-            orderId: order.id,
-            currencySymbol,
-            brandName,
-            download: true,
-          }),
-        });
-        if (!resp.ok) throw new Error("Failed to fetch server PDF invoice.");
-        const blob = await resp.blob();
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement("a");
-        a.href = url;
-        a.download = `${brandName.replace(/[^a-zA-Z0-9]+/g, "_")}_Invoice_${
-          order.billNumber || order.id
-        }.pdf`;
-        document.body.appendChild(a);
-        a.click();
-        document.body.removeChild(a);
-        setTimeout(() => URL.revokeObjectURL(url), 1500);
-      } catch (serverErr) {
-        console.error("Failed to download PDF receipt:", serverErr);
+        await preloadInvoiceAssets();
+        downloadOrderPDF(order, { brandName, currencySymbol });
+      } catch (err) {
+        console.error("Failed to download PDF receipt:", err);
       }
     }
   };

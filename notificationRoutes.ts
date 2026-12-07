@@ -3,9 +3,17 @@ import express from "express";
 import nodemailer from "nodemailer";
 import {
   generateAndStorePdfBill,
+  getConfiguredBusinessConfig,
   getPublicBaseUrl,
   PdfOrderPayload,
 } from "./pdfInvoice";
+import {
+  calculateInvoiceBreakdown,
+  formatIndianCurrency,
+  formatInvoiceDateTime,
+  resolveInvoicePaymentState,
+  sanitizeGatewayReference,
+} from "./src/utils/invoiceCalculations";
 import {
   authorizeGuestOrderAccess,
   ensurePgSchema,
@@ -90,8 +98,6 @@ function hasSmtpConfig(): boolean {
 }
 
 const EXTERNAL_FETCH_TIMEOUT_MS = 15_000;
-const MAX_CLIENT_PDF_BYTES = 5 * 1024 * 1024;
-const MAX_CLIENT_PDF_BASE64_LEN = Math.ceil((MAX_CLIENT_PDF_BYTES * 4) / 3) + 64;
 
 type PooledTransporter = ReturnType<typeof nodemailer.createTransport>;
 let cachedSmtpKey = "";
@@ -136,21 +142,6 @@ function getPooledSmtpTransporter(): PooledTransporter {
   return cachedSmtpTransporter;
 }
 
-function decodeSafeClientPdf(clientPdfBase64?: string): Buffer | undefined {
-  if (typeof clientPdfBase64 !== "string") return undefined;
-  const trimmed = clientPdfBase64.trim();
-  if (!trimmed) return undefined;
-  const cleanBase64 = trimmed.replace(/^data:application\/pdf[^,]*,/, "");
-  if (!cleanBase64 || cleanBase64.length > MAX_CLIENT_PDF_BASE64_LEN) {
-    return undefined;
-  }
-  const buf = Buffer.from(cleanBase64, "base64");
-  if (buf.byteLength === 0 || buf.byteLength > MAX_CLIENT_PDF_BYTES) {
-    return undefined;
-  }
-  return buf;
-}
-
 function hasResendConfig(): boolean {
   return Boolean(process.env.RESEND_API_KEY);
 }
@@ -176,10 +167,14 @@ function hasSmsConfig(): boolean {
 }
 
 function getOrderPaymentState(order: DispatchOrderPayload) {
-  const isCod = order.paymentChannel === "cod";
-  const isPaid = order.paymentStatus === "paid";
-  const isPendingVerification = !isCod && !isPaid;
-  return { isCod, isPaid, isPendingVerification };
+  const resolved = resolveInvoicePaymentState(order);
+  return {
+    isCod: resolved.isCod,
+    isPaid: resolved.isPaid,
+    isFailed: resolved.isFailed,
+    isPendingVerification: !resolved.isCod && resolved.isPending,
+    resolved,
+  };
 }
 
 function buildWhatsAppBillText(
@@ -188,28 +183,36 @@ function buildWhatsAppBillText(
   brandName: string,
   pdfUrl?: string
 ): string {
-  const { isCod, isPendingVerification } = getOrderPaymentState(order);
+  const { isCod, isFailed, isPendingVerification } = getOrderPaymentState(order);
   const billNo = order.billNumber || `BILL-${order.id}`;
+  const gatewayRef = sanitizeGatewayReference(order);
   const itemLines = order.items
     .map(
       (item, idx) =>
-        `${idx + 1}. ${item.productName} (${item.size} / ${item.color}) x${item.quantity} = ${currencySymbol}${(item.price * item.quantity).toLocaleString()}`
+        `${idx + 1}. ${item.productName} (${item.size} / ${item.color}) x${item.quantity} = ${formatIndianCurrency(
+          item.price * item.quantity,
+          currencySymbol
+        )}`
     )
     .join("\n");
 
-  const headerStatus = isCod
+  const headerStatus = isFailed
+    ? "PAYMENT FAILED — ACTION REQUIRED"
+    : isCod
     ? "COD ORDER CONFIRMED"
     : isPendingVerification
     ? "ORDER RECEIVED — PAYMENT PENDING VERIFICATION"
     : "RAZORPAY PAYMENT CONFIRMED";
 
-  const amountLine = isCod
-    ? `Amount Payable on Delivery: ${currencySymbol}${order.totalAmount.toLocaleString()} (Cash on Delivery)`
+  const amountLine = isFailed
+    ? `Order Total (Payment Failed / Unpaid): ${formatIndianCurrency(order.totalAmount, currencySymbol)}`
+    : isCod
+    ? `Amount Payable on Delivery: ${formatIndianCurrency(order.totalAmount, currencySymbol)} (Cash on Delivery)`
     : isPendingVerification
-    ? `Amount Due (Pending Verification): ${currencySymbol}${order.totalAmount.toLocaleString()} (${
+    ? `Amount Due (Pending Verification): ${formatIndianCurrency(order.totalAmount, currencySymbol)} (${
         order.paymentMethod || "UPI / Online"
       })`
-    : `Amount Paid: ${currencySymbol}${order.totalAmount.toLocaleString()} (${
+    : `Amount Paid: ${formatIndianCurrency(order.totalAmount, currencySymbol)} (${
         order.paymentMethod || "Razorpay Gateway"
       })`;
 
@@ -222,7 +225,7 @@ function buildWhatsAppBillText(
       ? [`Razorpay Payment ID: ${order.razorpayPaymentId}`]
       : []),
     ...(order.razorpayOrderId ? [`Razorpay Order ID: ${order.razorpayOrderId}`] : []),
-    ...(order.razorpayMeUrl ? [`Razorpay Gateway: ${order.razorpayMeUrl}`] : []),
+    ...(gatewayRef ? [`Gateway Ref: ${gatewayRef}`] : []),
     `Registered Customer: ${order.customerName} (${order.customerPhone})`,
     `Registered Email: ${order.customerEmail || "N/A"}`,
     `Fulfillment: ${
@@ -241,9 +244,9 @@ function buildWhatsAppBillText(
           "",
         ]
       : []),
-    `Your official PDF invoice (${billNo}.pdf) has also been sent to ${
+    `Your official PDF document (${billNo}.pdf) has also been sent to ${
       order.customerEmail || "your registered email"
-    }. Thank you for shopping with ${brandName}!`,
+    }. Thank you for choosing ${brandName}!`,
   ].join("\n");
 }
 
@@ -252,16 +255,37 @@ function buildSmsText(
   currencySymbol: string,
   brandName: string
 ): string {
-  const { isCod, isPendingVerification } = getOrderPaymentState(order);
+  const { isCod, isFailed, isPendingVerification } = getOrderPaymentState(order);
   const billNo = order.billNumber || `BILL-${order.id}`;
   const itemsCount = order.items.reduce((sum, i) => sum + i.quantity, 0);
+  if (isFailed) {
+    return `${brandName}: Payment failed for Order ${order.id} (${formatIndianCurrency(
+      order.totalAmount,
+      currencySymbol
+    )}). No amount was captured. Summary ${billNo} generated.`;
+  }
   if (isCod) {
-    return `${brandName}: Order ${order.id} CONFIRMED (COD)! Payable on delivery: ${currencySymbol}${order.totalAmount.toLocaleString()} (${itemsCount} item${itemsCount === 1 ? "" : "s"}). PDF Bill ${billNo} sent to ${order.customerEmail || "your email"}.`;
+    return `${brandName}: Order ${order.id} CONFIRMED (COD)! Payable on delivery: ${formatIndianCurrency(
+      order.totalAmount,
+      currencySymbol
+    )} (${itemsCount} item${itemsCount === 1 ? "" : "s"}). PDF Bill ${billNo} sent to ${
+      order.customerEmail || "your email"
+    }.`;
   }
   if (isPendingVerification) {
-    return `${brandName}: Order ${order.id} received (${currencySymbol}${order.totalAmount.toLocaleString()}). Payment verification pending${order.transactionId ? ` (Ref: ${order.transactionId})` : ""}. Bill ${billNo} generated.`;
+    return `${brandName}: Order ${order.id} received (${formatIndianCurrency(
+      order.totalAmount,
+      currencySymbol
+    )}). Payment verification pending${
+      order.transactionId ? ` (Ref: ${order.transactionId})` : ""
+    }. Bill ${billNo} generated.`;
   }
-  return `${brandName}: Order ${order.id} CONFIRMED via Razorpay! ${currencySymbol}${order.totalAmount.toLocaleString()} (${itemsCount} item${itemsCount === 1 ? "" : "s"}). Pay ID: ${order.razorpayPaymentId || order.transactionId || "VERIFIED"}. PDF Bill ${billNo} sent to ${order.customerEmail || "your email"} & WhatsApp.`;
+  return `${brandName}: Order ${order.id} CONFIRMED via Razorpay! ${formatIndianCurrency(
+    order.totalAmount,
+    currencySymbol
+  )} (${itemsCount} item${itemsCount === 1 ? "" : "s"}). Pay ID: ${
+    order.razorpayPaymentId || order.transactionId || "VERIFIED"
+  }. PDF Bill ${billNo} sent to ${order.customerEmail || "your email"} & WhatsApp.`;
 }
 
 function buildPlainTextBill(
@@ -270,45 +294,48 @@ function buildPlainTextBill(
   brandName: string,
   pdfUrl?: string
 ): string {
-  const deliveryFee = order.deliveryMethod === "delivery" ? 100 : 0;
-  const subtotal = Math.max(0, order.totalAmount - deliveryFee);
-  const gstIncluded = Math.round(order.totalAmount * 0.0476);
-  const { isCod, isPendingVerification } = getOrderPaymentState(order);
+  const biz = getConfiguredBusinessConfig();
+  const breakdown = calculateInvoiceBreakdown(order, biz.gstRatePercent);
+  const { isCod, isFailed, resolved } = getOrderPaymentState(order);
   const billNo = order.billNumber || `BILL-${order.id}`;
+  const gatewayRef = sanitizeGatewayReference(order);
 
   const lines = [
     "====================================================",
-    `              ${brandName.toUpperCase()} STREETWEAR`,
-    "        OFFICIAL TAX INVOICE & PAYMENT RECEIPT",
+    `              ${brandName.toUpperCase()} — WEAR YOUR STORY`,
+    `        ${resolved.documentTitle}`,
     "====================================================",
     "",
+    ...(biz.gstin ? [`Merchant GSTIN:     ${biz.gstin}`] : []),
     `Invoice / Bill No:  ${billNo}`,
     `Order ID:           ${order.id}`,
-    `Date & Time:        ${order.createdAt}`,
+    `Date & Time:        ${formatInvoiceDateTime(order.createdAt)}`,
     `Payment Method:     ${
-      order.paymentMethod || (isCod ? "Cash on Delivery (COD)" : "Razorpay Gateway")
+      order.paymentMethod ||
+      (isCod ? "Cash on Delivery (COD)" : isFailed ? "Online Payment (Failed)" : "Razorpay Gateway")
     }`,
     ...(order.razorpayOrderId ? [`Razorpay Order ID:  ${order.razorpayOrderId}`] : []),
     ...(order.razorpayPaymentId ? [`Razorpay Pay ID:    ${order.razorpayPaymentId}`] : []),
-    ...(order.razorpayMeUrl ? [`Razorpay Link:      ${order.razorpayMeUrl}`] : []),
-    `Transaction Ref:    ${order.transactionId || (isCod ? "PAYABLE ON DELIVERY" : "N/A")}`,
-    `Payment Status:     ${
-      isCod
-        ? "CASH ON DELIVERY — PAYABLE AT DOORSTEP"
-        : isPendingVerification
-        ? "PAYMENT PENDING VERIFICATION — UNPAID"
-        : "RAZORPAY GATEWAY CONFIRMED — PAID"
+    ...(gatewayRef ? [`Gateway Ref:        ${gatewayRef}`] : []),
+    `Transaction Ref:    ${
+      order.razorpayPaymentId ||
+      (order.transactionId && !/^[a-f0-9]{40,}$/i.test(order.transactionId)
+        ? order.transactionId
+        : isCod
+        ? "PAYABLE ON DELIVERY"
+        : "N/A")
     }`,
+    `Payment Status:     ${resolved.bannerTitle} (${resolved.badgeText})`,
     ...(pdfUrl ? [`PDF Invoice Link:   ${pdfUrl}`] : []),
     "",
     "----------------------------------------------------",
-    "CUSTOMER DETAILS (REGISTERED)",
+    "BILLED TO",
     "----------------------------------------------------",
-    `Billed To:          ${order.customerName}`,
+    `Customer:           ${order.customerName}`,
     `Email:              ${order.customerEmail || "Not provided"}`,
     `Mobile / WhatsApp:  ${order.customerPhone}`,
-    `Logistics Option:   ${
-      order.deliveryMethod === "delivery" ? "Hand Delivery" : "Local Pickup"
+    `Delivery Method:    ${
+      order.deliveryMethod === "delivery" ? "Hand Delivery" : "Studio Pick-up"
     }`,
   ];
 
@@ -319,17 +346,18 @@ function buildPlainTextBill(
   lines.push(
     "",
     "----------------------------------------------------",
-    "PURCHASED ITEMS",
+    "ORDER SUMMARY",
     "----------------------------------------------------"
   );
 
   order.items.forEach((item, idx) => {
     lines.push(`${idx + 1}. ${item.productName}`);
-    lines.push(`   Size: ${item.size} | Color: ${item.color}`);
+    lines.push(`   Size: ${item.size} | Colour: ${item.color}`);
     lines.push(
-      `   Qty: ${item.quantity} x ${currencySymbol}${item.price.toLocaleString()} = ${currencySymbol}${(
-        item.price * item.quantity
-      ).toLocaleString()}`
+      `   Qty: ${item.quantity} x ${formatIndianCurrency(
+        item.price,
+        currencySymbol
+      )} = ${formatIndianCurrency(item.price * item.quantity, currencySymbol)}`
     );
   });
 
@@ -338,19 +366,25 @@ function buildPlainTextBill(
     "----------------------------------------------------",
     "BILL BREAKDOWN",
     "----------------------------------------------------",
-    `Subtotal:           ${currencySymbol}${subtotal.toLocaleString()}`,
-    `Delivery Charges:   ${deliveryFee > 0 ? `${currencySymbol}${deliveryFee}` : "Free"}`,
-    `GST (5% Included):  ${currencySymbol}${gstIncluded.toLocaleString()}`,
-    `${
-      isCod
-        ? "Total COD Due:"
-        : isPendingVerification
-        ? "Total Due (Pending):"
-        : "Grand Total Paid:"
-    }   ${currencySymbol}${order.totalAmount.toLocaleString()}`,
+    `Subtotal:           ${formatIndianCurrency(breakdown.itemsSubtotal, currencySymbol)}`,
+    `Delivery Fee:       ${
+      breakdown.deliveryFee > 0
+        ? formatIndianCurrency(breakdown.deliveryFee, currencySymbol)
+        : "Free"
+    }`,
+    ...(breakdown.gstRatePercent > 0
+      ? [
+          `GST (${breakdown.gstRatePercent}% Included):  ${formatIndianCurrency(
+            breakdown.gstIncludedAmount,
+            currencySymbol
+          )}`,
+        ]
+      : []),
+    `${resolved.totalLabel}: ${formatIndianCurrency(breakdown.grandTotal, currencySymbol)}`,
     "",
     "====================================================",
-    `Thank you for shopping at ${brandName}!`,
+    `Thank you for choosing ${brandName}. We appreciate your order.`,
+    ...(biz.businessAddress ? [`Registered Office: ${biz.businessAddress}`] : []),
     "===================================================="
   );
 
@@ -369,67 +403,76 @@ function buildConfirmationEmailHtml(
       <tr>
         <td style="padding:10px 8px;border-bottom:1px solid #e4e4e7;">
           <strong>${escapeHtml(item.productName)}</strong><br/>
-          <span style="font-size:12px;color:#71717a;">Size: ${escapeHtml(item.size)} | Color: ${escapeHtml(item.color)}</span>
+          <span style="font-size:12px;color:#71717a;">Size: ${escapeHtml(item.size)} | Colour: ${escapeHtml(item.color)}</span>
         </td>
         <td style="padding:10px 8px;border-bottom:1px solid #e4e4e7;text-align:center;">${item.quantity}</td>
         <td style="padding:10px 8px;border-bottom:1px solid #e4e4e7;text-align:right;font-weight:700;">
-          ${escapeHtml(currencySymbol)}${(item.price * item.quantity).toLocaleString()}
+          ${escapeHtml(formatIndianCurrency(item.price * item.quantity, currencySymbol))}
         </td>
       </tr>`
     )
     .join("");
 
-  const { isCod, isPendingVerification } = getOrderPaymentState(order);
+  const { isCod, isFailed, isPendingVerification, resolved } = getOrderPaymentState(order);
   const billNo = order.billNumber || `BILL-${order.id}`;
+  const gatewayRef = sanitizeGatewayReference(order);
+  const headerAccent = isFailed ? "#f87171" : isCod || isPendingVerification ? "#fbbf24" : "#34d399";
 
   return `
   <div style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;background:#f4f4f5;padding:24px;">
     <div style="max-width:600px;margin:0 auto;background:#ffffff;border-radius:16px;border:1px solid #e4e4e7;overflow:hidden;">
-      <div style="background:#09090b;color:#ffffff;padding:24px;text-align:center;">
-        <div style="font-size:11px;letter-spacing:2px;color:${
-          isCod || isPendingVerification ? "#fbbf24" : "#34d399"
-        };text-transform:uppercase;font-weight:700;">${
-          isCod
-            ? "COD Order Confirmed"
-            : isPendingVerification
-            ? "Order Received — Pending Verification"
-            : "Razorpay Gateway Verified"
-        }</div>
-        <h1 style="margin:8px 0 4px;font-size:22px;letter-spacing:1px;">${escapeHtml(brandName)}</h1>
-        <p style="margin:0;font-size:12px;color:#a1a1aa;">Order #${escapeHtml(order.id)} • PDF Invoice #${escapeHtml(billNo)}</p>
+      <div style="background:#000000;color:#ffffff;padding:24px;text-align:center;">
+        <div style="font-size:11px;letter-spacing:2px;color:${headerAccent};text-transform:uppercase;font-weight:700;">${escapeHtml(
+    resolved.bannerTitle
+  )}</div>
+        <h1 style="margin:8px 0 4px;font-size:22px;letter-spacing:1.2px;">${escapeHtml(brandName)}</h1>
+        <p style="margin:0 0 6px;font-size:10px;letter-spacing:2.4px;color:#a1a1aa;text-transform:uppercase;">Wear Your Story</p>
+        <p style="margin:0;font-size:12px;color:#d4d4d8;">Order #${escapeHtml(order.id)} • Invoice #${escapeHtml(billNo)}</p>
       </div>
       <div style="padding:24px;color:#18181b;font-size:14px;line-height:1.6;">
         <p style="margin-top:0;">Hi <strong>${escapeHtml(order.customerName)}</strong>,</p>
         <p>${
-          isCod
-            ? `Your Cash on Delivery order of <strong>${escapeHtml(currencySymbol)}${order.totalAmount.toLocaleString()}</strong> is confirmed! Your official PDF invoice is attached.`
+          isFailed
+            ? `Your online payment attempt for <strong>${escapeHtml(
+                formatIndianCurrency(order.totalAmount, currencySymbol)
+              )}</strong> did not succeed and no payment was captured. Your order summary PDF is attached.`
+            : isCod
+            ? `Your Cash on Delivery order of <strong>${escapeHtml(
+                formatIndianCurrency(order.totalAmount, currencySymbol)
+              )}</strong> is confirmed. Your official PDF invoice is attached.`
             : isPendingVerification
-            ? `Your order of <strong>${escapeHtml(currencySymbol)}${order.totalAmount.toLocaleString()}</strong> has been placed and is awaiting merchant/gateway payment verification. Your invoice summary is attached.`
-            : `Your Razorpay payment of <strong>${escapeHtml(currencySymbol)}${order.totalAmount.toLocaleString()}</strong> has been confirmed by the Razorpay gateway! Your official PDF tax invoice is attached.`
+            ? `Your order of <strong>${escapeHtml(
+                formatIndianCurrency(order.totalAmount, currencySymbol)
+              )}</strong> has been received and is awaiting payment verification. Your invoice summary is attached.`
+            : `Your Razorpay payment of <strong>${escapeHtml(
+                formatIndianCurrency(order.totalAmount, currencySymbol)
+              )}</strong> has been confirmed. Your official PDF tax invoice is attached.`
         }</p>
         <div style="background:#fafafa;border:1px solid #e4e4e7;border-radius:12px;padding:14px;font-size:12px;margin:16px 0;">
           <div><strong>Order ID:</strong> ${escapeHtml(order.id)}</div>
           <div><strong>Invoice No:</strong> ${escapeHtml(billNo)}</div>
+          <div><strong>Date &amp; Time:</strong> ${escapeHtml(formatInvoiceDateTime(order.createdAt))}</div>
           <div><strong>Payment Method:</strong> ${escapeHtml(order.paymentMethod || (isCod ? "Cash on Delivery (COD)" : "Razorpay"))}</div>
+          <div><strong>Status:</strong> ${escapeHtml(resolved.badgeText)}</div>
           ${order.razorpayPaymentId ? `<div><strong>Razorpay Payment ID:</strong> ${escapeHtml(order.razorpayPaymentId)}</div>` : ""}
           ${order.razorpayOrderId ? `<div><strong>Razorpay Order ID:</strong> ${escapeHtml(order.razorpayOrderId)}</div>` : ""}
-          ${order.razorpayMeUrl ? `<div><strong>Razorpay Gateway:</strong> ${escapeHtml(order.razorpayMeUrl)}</div>` : ""}
+          ${gatewayRef ? `<div><strong>Gateway Ref:</strong> ${escapeHtml(gatewayRef)}</div>` : ""}
           <div><strong>Registered Mobile:</strong> ${escapeHtml(order.customerPhone)}</div>
-          <div><strong>Fulfillment:</strong> ${order.deliveryMethod === "delivery" ? `Hand Delivery — ${escapeHtml(order.customerAddress || "")}` : "Local Studio Pickup"}</div>
+          <div><strong>Fulfillment:</strong> ${order.deliveryMethod === "delivery" ? `Hand Delivery — ${escapeHtml(order.customerAddress || "")}` : "Local Studio Pick-up"}</div>
         </div>
         ${
           pdfUrl
             ? `<div style="text-align:center;margin:18px 0;">
-                 <a href="${escapeHtml(pdfUrl)}" style="display:inline-block;padding:10px 20px;background:#10b981;color:#09090b;font-weight:700;text-decoration:none;border-radius:10px;font-size:13px;">Download PDF Invoice (${escapeHtml(billNo)}.pdf)</a>
+                 <a href="${escapeHtml(pdfUrl)}" style="display:inline-block;padding:10px 20px;background:#047857;color:#ffffff;font-weight:700;text-decoration:none;border-radius:10px;font-size:13px;">Download PDF Invoice (${escapeHtml(billNo)}.pdf)</a>
                </div>`
             : ""
         }
         <table style="width:100%;border-collapse:collapse;font-size:13px;margin-top:12px;">
           <thead>
-            <tr style="color:#71717a;font-size:11px;text-transform:uppercase;">
-              <th style="text-align:left;padding:8px;border-bottom:1px solid #e4e4e7;">Item</th>
-              <th style="text-align:center;padding:8px;border-bottom:1px solid #e4e4e7;">Qty</th>
-              <th style="text-align:right;padding:8px;border-bottom:1px solid #e4e4e7;">Total</th>
+            <tr style="background:#09090b;color:#ffffff;font-size:11px;text-transform:uppercase;">
+              <th style="text-align:left;padding:8px;">Item</th>
+              <th style="text-align:center;padding:8px;">Qty</th>
+              <th style="text-align:right;padding:8px;">Amount</th>
             </tr>
           </thead>
           <tbody>${itemRows}</tbody>
@@ -445,12 +488,17 @@ function buildPaymentBillEmailHtml(
   brandName: string,
   pdfUrl?: string
 ): string {
-  const deliveryFee = order.deliveryMethod === "delivery" ? 100 : 0;
-  const subtotal = Math.max(0, order.totalAmount - deliveryFee);
-  const gstIncluded = Math.round(order.totalAmount * 0.0476);
-  const { isCod, isPendingVerification } = getOrderPaymentState(order);
-  const isUnpaidBadge = isCod || isPendingVerification;
+  const biz = getConfiguredBusinessConfig();
+  const breakdown = calculateInvoiceBreakdown(order, biz.gstRatePercent);
+  const { isCod, isFailed, resolved } = getOrderPaymentState(order);
   const billNo = order.billNumber || `BILL-${order.id}`;
+  const gatewayRef = sanitizeGatewayReference(order);
+
+  const badgeStyles = resolved.isPaid
+    ? { bg: "#ecfdf5", border: "#a7f3d0", color: "#047857" }
+    : isFailed
+    ? { bg: "#fef2f2", border: "#fecaca", color: "#b91c1c" }
+    : { bg: "#fffbeb", border: "#fde68a", color: "#b45309" };
 
   const itemRows = order.items
     .map(
@@ -458,12 +506,14 @@ function buildPaymentBillEmailHtml(
       <tr>
         <td style="padding:10px 6px;border-bottom:1px solid #f4f4f5;">
           <strong>${escapeHtml(item.productName)}</strong><br/>
-          <span style="font-size:11px;color:#71717a;">Size: ${escapeHtml(item.size)} | Color: ${escapeHtml(item.color)}</span>
+          <span style="font-size:11px;color:#71717a;">Size: ${escapeHtml(item.size)} | Colour: ${escapeHtml(item.color)}</span>
         </td>
         <td style="padding:10px 6px;border-bottom:1px solid #f4f4f5;text-align:center;">${item.quantity}</td>
-        <td style="padding:10px 6px;border-bottom:1px solid #f4f4f5;text-align:right;">${escapeHtml(currencySymbol)}${item.price.toLocaleString()}</td>
+        <td style="padding:10px 6px;border-bottom:1px solid #f4f4f5;text-align:right;">${escapeHtml(
+          formatIndianCurrency(item.price, currencySymbol)
+        )}</td>
         <td style="padding:10px 6px;border-bottom:1px solid #f4f4f5;text-align:right;font-weight:700;">
-          ${escapeHtml(currencySymbol)}${(item.price * item.quantity).toLocaleString()}
+          ${escapeHtml(formatIndianCurrency(item.price * item.quantity, currencySymbol))}
         </td>
       </tr>`
     )
@@ -471,101 +521,127 @@ function buildPaymentBillEmailHtml(
 
   return `
   <div style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;background:#f4f4f5;padding:24px;">
-    <div style="max-width:620px;margin:0 auto;background:#ffffff;border-radius:16px;border:1px solid #e4e4e7;padding:28px;">
-      <div style="text-align:center;border-bottom:2px solid #f4f4f5;padding-bottom:18px;margin-bottom:18px;">
-        <h1 style="margin:0;font-size:20px;letter-spacing:1.5px;text-transform:uppercase;color:#18181b;">${escapeHtml(brandName)}</h1>
-        <p style="margin:4px 0 8px;font-size:12px;color:#71717a;">Official Tax Invoice &amp; PDF Payment Receipt</p>
-        <span style="display:inline-block;padding:4px 12px;background:${isUnpaidBadge ? "#fef3c7" : "#ecfdf5"};border:1px solid ${isUnpaidBadge ? "#fcd34d" : "#a7f3d0"};color:${isUnpaidBadge ? "#b45309" : "#047857"};border-radius:9999px;font-size:11px;font-weight:700;">
-          ${
-            isCod
-              ? "CASH ON DELIVERY — PAY AT DELIVERY"
-              : isPendingVerification
-              ? "PAYMENT PENDING VERIFICATION — UNPAID"
-              : "CONFIRMED BY RAZORPAY GATEWAY"
-          }
-        </span>
+    <div style="max-width:620px;margin:0 auto;background:#ffffff;border-radius:16px;border:1px solid #e4e4e7;overflow:hidden;">
+      <div style="background:#000000;color:#ffffff;padding:22px 28px;text-align:center;">
+        <h1 style="margin:0;font-size:20px;letter-spacing:1.6px;text-transform:uppercase;color:#ffffff;">${escapeHtml(
+          brandName
+        )}</h1>
+        <p style="margin:4px 0 6px;font-size:10px;letter-spacing:2.4px;text-transform:uppercase;color:#a1a1aa;">Wear Your Story</p>
+        <p style="margin:0;font-size:12px;color:#d4d4d8;">${escapeHtml(resolved.documentTitle)}</p>
+        ${
+          biz.gstin
+            ? `<p style="margin:4px 0 0;font-size:10px;color:#a1a1aa;">GSTIN: ${escapeHtml(biz.gstin)}</p>`
+            : ""
+        }
       </div>
+      <div style="padding:26px;">
+        <div style="text-align:center;margin-bottom:18px;">
+          <span style="display:inline-block;padding:5px 14px;background:${badgeStyles.bg};border:1px solid ${badgeStyles.border};color:${badgeStyles.color};border-radius:6px;font-size:11px;font-weight:700;">
+            ${escapeHtml(resolved.badgeText)} — ${escapeHtml(resolved.bannerTitle)}
+          </span>
+        </div>
 
-      <table style="width:100%;background:#fafafa;border-radius:12px;padding:14px;font-size:12px;margin-bottom:18px;">
-        <tr>
-          <td style="padding:4px 8px;">
-            <span style="color:#71717a;">INVOICE / BILL NO</span><br/>
-            <strong>${escapeHtml(billNo)} (${escapeHtml(order.id)})</strong>
-          </td>
-          <td style="padding:4px 8px;text-align:right;">
-            <span style="color:#71717a;">BILL DATE</span><br/>
-            <strong>${escapeHtml(order.createdAt)}</strong>
-          </td>
-        </tr>
-        <tr>
-          <td style="padding:4px 8px;">
-            <span style="color:#71717a;">${order.razorpayPaymentId ? "RAZORPAY PAYMENT ID" : "TRANSACTION REF"}</span><br/>
-            <strong>${escapeHtml(order.razorpayPaymentId || order.transactionId || (isCod ? "COD-ON-DELIVERY" : "N/A"))}</strong>
-            ${order.razorpayMeUrl ? `<br/><span style="font-size:10px;color:#047857;">Via ${escapeHtml(order.razorpayMeUrl)}</span>` : ""}
-          </td>
-          <td style="padding:4px 8px;text-align:right;">
-            <span style="color:#71717a;">PAYMENT METHOD</span><br/>
-            <strong>${escapeHtml(order.paymentMethod || (isCod ? "Cash on Delivery (COD)" : "Razorpay"))}</strong>
-          </td>
-        </tr>
-      </table>
-
-      <div style="font-size:12px;color:#3f3f46;margin-bottom:18px;line-height:1.6;">
-        <div style="font-size:11px;font-weight:800;text-transform:uppercase;color:#18181b;border-bottom:1px solid #e4e4e7;padding-bottom:4px;margin-bottom:8px;">Billed To</div>
-        <div><strong>Customer:</strong> ${escapeHtml(order.customerName)}</div>
-        <div><strong>Email:</strong> ${escapeHtml(order.customerEmail || "N/A")}</div>
-        <div><strong>Registered Mobile:</strong> ${escapeHtml(order.customerPhone)}</div>
-        <div><strong>Delivery:</strong> ${order.deliveryMethod === "delivery" ? escapeHtml(order.customerAddress || "Hand Delivery") : "In-Person Studio Pickup"}</div>
-      </div>
-
-      ${
-        pdfUrl
-          ? `<div style="text-align:center;margin:14px 0 18px;">
-               <a href="${escapeHtml(pdfUrl)}" style="display:inline-block;padding:10px 18px;background:#09090b;color:#ffffff;font-weight:700;text-decoration:none;border-radius:10px;font-size:12px;">Open / Download Official PDF Invoice</a>
-             </div>`
-          : ""
-      }
-
-      <table style="width:100%;border-collapse:collapse;font-size:12px;">
-        <thead>
-          <tr style="color:#71717a;border-bottom:1px solid #e4e4e7;">
-            <th style="text-align:left;padding:8px 6px;">Item</th>
-            <th style="text-align:center;padding:8px 6px;">Qty</th>
-            <th style="text-align:right;padding:8px 6px;">Rate</th>
-            <th style="text-align:right;padding:8px 6px;">Total</th>
+        <table style="width:100%;background:#fafafa;border:1px solid #e4e4e7;border-radius:12px;padding:12px;font-size:12px;margin-bottom:18px;">
+          <tr>
+            <td style="padding:4px 8px;">
+              <span style="color:#71717a;">INVOICE / BILL NO</span><br/>
+              <strong>${escapeHtml(billNo)} (${escapeHtml(order.id)})</strong>
+            </td>
+            <td style="padding:4px 8px;text-align:right;">
+              <span style="color:#71717a;">INVOICE DATE</span><br/>
+              <strong>${escapeHtml(formatInvoiceDateTime(order.createdAt))}</strong>
+            </td>
           </tr>
-        </thead>
-        <tbody>${itemRows}</tbody>
-      </table>
+          <tr>
+            <td style="padding:4px 8px;">
+              <span style="color:#71717a;">${order.razorpayPaymentId ? "RAZORPAY PAYMENT ID" : "TRANSACTION REF"}</span><br/>
+              <strong>${escapeHtml(
+                order.razorpayPaymentId ||
+                  (order.transactionId && !/^[a-f0-9]{40,}$/i.test(order.transactionId)
+                    ? order.transactionId
+                    : isCod
+                    ? "COD-ON-DELIVERY"
+                    : "N/A")
+              )}</strong>
+              ${gatewayRef ? `<br/><span style="font-size:10px;color:#047857;">Via ${escapeHtml(gatewayRef)}</span>` : ""}
+            </td>
+            <td style="padding:4px 8px;text-align:right;">
+              <span style="color:#71717a;">PAYMENT METHOD</span><br/>
+              <strong>${escapeHtml(
+                order.paymentMethod || (isCod ? "Cash on Delivery (COD)" : "Razorpay Gateway")
+              )}</strong>
+            </td>
+          </tr>
+        </table>
 
-      <div style="margin-top:18px;border-top:1px solid #e4e4e7;padding-top:12px;font-size:12px;color:#3f3f46;">
-        <div style="display:flex;justify-content:space-between;margin-bottom:6px;">
-          <span>Subtotal:</span>
-          <span>${escapeHtml(currencySymbol)}${subtotal.toLocaleString()}</span>
+        <div style="font-size:12px;color:#3f3f46;margin-bottom:18px;line-height:1.6;">
+          <div style="font-size:11px;font-weight:800;text-transform:uppercase;color:#18181b;border-bottom:1px solid #e4e4e7;padding-bottom:4px;margin-bottom:8px;">Billed To</div>
+          <div><strong>Customer:</strong> ${escapeHtml(order.customerName)}</div>
+          <div><strong>Email:</strong> ${escapeHtml(order.customerEmail || "Not provided")}</div>
+          <div><strong>Mobile:</strong> ${escapeHtml(order.customerPhone)}</div>
+          <div><strong>Delivery:</strong> ${
+            order.deliveryMethod === "delivery"
+              ? `Hand Delivery — ${escapeHtml(order.customerAddress || "")}`
+              : "Studio Pick-up"
+          }</div>
         </div>
-        <div style="display:flex;justify-content:space-between;margin-bottom:6px;">
-          <span>Delivery Charges:</span>
-          <span>${deliveryFee > 0 ? `${escapeHtml(currencySymbol)}${deliveryFee}` : "Free"}</span>
+
+        ${
+          pdfUrl
+            ? `<div style="text-align:center;margin:14px 0 18px;">
+                 <a href="${escapeHtml(pdfUrl)}" style="display:inline-block;padding:10px 18px;background:#09090b;color:#ffffff;font-weight:700;text-decoration:none;border-radius:10px;font-size:12px;">Open / Download Official PDF Invoice</a>
+               </div>`
+            : ""
+        }
+
+        <table style="width:100%;border-collapse:collapse;font-size:12px;">
+          <thead>
+            <tr style="background:#09090b;color:#ffffff;">
+              <th style="text-align:left;padding:8px 6px;">Item</th>
+              <th style="text-align:center;padding:8px 6px;">Qty</th>
+              <th style="text-align:right;padding:8px 6px;">Unit Price</th>
+              <th style="text-align:right;padding:8px 6px;">Amount</th>
+            </tr>
+          </thead>
+          <tbody>${itemRows}</tbody>
+        </table>
+
+        <div style="margin-top:18px;border-top:1px solid #e4e4e7;padding-top:12px;font-size:12px;color:#3f3f46;">
+          <div style="display:flex;justify-content:space-between;margin-bottom:6px;">
+            <span>Subtotal:</span>
+            <span>${escapeHtml(formatIndianCurrency(breakdown.itemsSubtotal, currencySymbol))}</span>
+          </div>
+          <div style="display:flex;justify-content:space-between;margin-bottom:6px;">
+            <span>Delivery fee:</span>
+            <span>${
+              breakdown.deliveryFee > 0
+                ? escapeHtml(formatIndianCurrency(breakdown.deliveryFee, currencySymbol))
+                : "Free"
+            }</span>
+          </div>
+          ${
+            breakdown.gstRatePercent > 0
+              ? `<div style="display:flex;justify-content:space-between;margin-bottom:8px;color:#71717a;font-size:11px;">
+                   <span>GST (${breakdown.gstRatePercent}% included):</span>
+                   <span>${escapeHtml(formatIndianCurrency(breakdown.gstIncludedAmount, currencySymbol))}</span>
+                 </div>`
+              : ""
+          }
+          <div style="display:flex;justify-content:space-between;font-size:16px;font-weight:800;color:${badgeStyles.color};border-top:2px solid #e4e4e7;padding-top:10px;">
+            <span>${escapeHtml(resolved.totalLabel)}:</span>
+            <span>${escapeHtml(formatIndianCurrency(breakdown.grandTotal, currencySymbol))}</span>
+          </div>
         </div>
-        <div style="display:flex;justify-content:space-between;margin-bottom:8px;color:#71717a;font-size:11px;">
-          <span>GST (5% Included):</span>
-          <span>${escapeHtml(currencySymbol)}${gstIncluded.toLocaleString()}</span>
-        </div>
-        <div style="display:flex;justify-content:space-between;font-size:16px;font-weight:800;color:#18181b;border-top:2px dashed #e4e4e7;padding-top:10px;">
-          <span>${
-            isCod
-              ? "TOTAL PAYABLE ON DELIVERY:"
-              : isPendingVerification
-              ? "TOTAL DUE (UNVERIFIED):"
-              : "TOTAL PAID:"
-          }</span>
-          <span>${escapeHtml(currencySymbol)}${order.totalAmount.toLocaleString()}</span>
-        </div>
+
+        <p style="margin-top:24px;padding-top:14px;border-top:1px solid #f4f4f5;font-size:11px;color:#71717a;text-align:center;">
+          Thank you for choosing Thread Den. We appreciate your order.
+          ${
+            biz.businessAddress
+              ? `<br/>Registered Office: ${escapeHtml(biz.businessAddress)}`
+              : ""
+          }
+        </p>
       </div>
-
-      <p style="margin-top:24px;padding-top:14px;border-top:1px solid #f4f4f5;font-size:11px;color:#a1a1aa;text-align:center;">
-        Your PDF invoice is attached to this email and shared via WhatsApp to ${escapeHtml(order.customerPhone)}.
-      </p>
     </div>
   </div>`;
 }
@@ -582,6 +658,14 @@ export interface QueryableDb {
 }
 
 export function mapDbOrderRowToDispatchPayload(row: any): DispatchOrderPayload {
+  const rawPayStatus = String(row.payment_status || "").trim().toLowerCase();
+  const paymentStatus: "paid" | "failed" | "unpaid" =
+    rawPayStatus === "paid"
+      ? "paid"
+      : rawPayStatus === "failed"
+      ? "failed"
+      : "unpaid";
+
   return {
     id: String(row.id),
     customerName: String(row.customer_name || ""),
@@ -600,7 +684,7 @@ export function mapDbOrderRowToDispatchPayload(row: any): DispatchOrderPayload {
         ? "card"
         : "upi",
     paymentMethod: row.payment_method ? String(row.payment_method) : undefined,
-    paymentStatus: row.payment_status === "paid" ? "paid" : "unpaid",
+    paymentStatus,
     transactionId: row.transaction_id ? String(row.transaction_id) : undefined,
     billNumber: row.bill_number ? String(row.bill_number) : undefined,
     razorpayOrderId: row.razorpay_order_id ? String(row.razorpay_order_id) : undefined,
@@ -1553,10 +1637,9 @@ export async function dispatchOrderNotificationsToUser(params: {
   const eventKey = normalizeOrderEventKey(order, params.eventKey);
   const now = new Date().toISOString();
   const billNo = order.billNumber || `BILL-${order.id}`;
-  const { isCod, isPendingVerification } = getOrderPaymentState(order);
-  const clientBuffer = decodeSafeClientPdf(clientPdfBase64);
+  const { isCod, isFailed, isPendingVerification } = getOrderPaymentState(order);
 
-  // 1. Store/generate PDF invoice durably with worker ownership check
+  // 1. Store/generate authoritative PDF invoice directly from the canonical PostgreSQL order record
   const pdfClaim = await claimChannelDelivery({
     orderId: order.id,
     eventKey,
@@ -1575,8 +1658,6 @@ export async function dispatchOrderNotificationsToUser(params: {
     currencySymbol,
     brandName,
     baseUrl,
-    overrideBuffer: clientBuffer,
-    overrideFilename: clientPdfFilename,
   });
 
   if (pdfClaim.action === "proceed") {
@@ -1615,7 +1696,9 @@ export async function dispatchOrderNotificationsToUser(params: {
     : undefined;
 
   const confirmSubject = `${brandName} — ${
-    isCod
+    isFailed
+      ? "Payment Failed (Action Required)"
+      : isCod
       ? "COD Order Confirmed"
       : isPendingVerification
       ? "Order Received (Pending Verification)"
@@ -2430,14 +2513,11 @@ export function registerNotificationRoutes(app: express.Application) {
         }
       }
 
-      const clientBuffer = decodeSafeClientPdf(body.clientPdfBase64);
       const generatedPdf = await generateAndStorePdfBill({
         order: { ...canonicalOrder, billNumber: billNo },
         currencySymbol,
         brandName,
         baseUrl,
-        overrideBuffer: clientBuffer,
-        overrideFilename: body.clientPdfFilename,
       });
 
       const billText = buildPlainTextBill(
